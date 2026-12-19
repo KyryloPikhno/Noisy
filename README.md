@@ -1,6 +1,6 @@
 
 # Noisy
-[![CircleCI](https://circleci.com/gh/1tayH/noisy/tree/master.svg?style=shield)](https://circleci.com/gh/1tayH/noisy/tree/master)
+[![CI](https://github.com/KyryloPikhno/noisy/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/KyryloPikhno/noisy/actions/workflows/ci.yml)
 
 A simple python script that generates random HTTP/DNS traffic noise in the background while you go about your regular web browsing, to make your web traffic data less valuable for selling and for extra obscurity.
 
@@ -96,14 +96,23 @@ DEBUG:urllib3.connectionpool:https://www.reddit.com:443 "GET /user/Saditon HTTP/
 
 ## Development
 
-Linting and formatting are handled by [Ruff](https://docs.astral.sh/ruff/), and the tests use only the standard library (all HTTP requests are mocked):
+Linting and formatting are handled by [Ruff](https://docs.astral.sh/ruff/), and the tests run with [pytest](https://docs.pytest.org/) (the legacy `unittest` suite is still compatible). No test ever touches the real network: HTTP is either mocked or served by a local test server, and a test fixture blocks all non-loopback connections.
 
 ```
 pip install -e ".[dev]"
+
+# lint and check formatting
 ruff check .
 ruff format --check .
+
+# run the test suite with coverage (fails under 90%)
+python -m pytest --cov=noisy --cov-report=term-missing
+
+# the original unittest runner still works too
 python -m unittest discover -s tests
 ```
+
+Continuous integration runs on GitHub Actions (see `.github/workflows/ci.yml`): Ruff lint and format checks, the test suite with coverage on Python 3.11–3.14, a package build, and CLI smoke tests on every pull request and push to `master`.
 
 ## Some examples
 
