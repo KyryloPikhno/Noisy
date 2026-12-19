@@ -5,7 +5,9 @@ All HTTP interaction is mocked; no real network traffic is generated.
 
 from __future__ import annotations
 
+import itertools
 import json
+import time
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -43,6 +45,7 @@ def make_response(content: bytes, content_type: str = "text/html") -> requests.R
     response = requests.Response()
     response.status_code = 200
     response._content = content
+    response._content_consumed = True  # lets iter_content() replay the canned body
     response.headers["Content-Type"] = content_type
     response.encoding = requests.utils.get_encoding_from_headers(response.headers)
     return response
@@ -51,22 +54,25 @@ def make_response(content: bytes, content_type: str = "text/html") -> requests.R
 class TestBrowseFromLinks:
     def test_follows_links_and_replaces_link_list(self):
         crawler = make_crawler(max_depth=2)
-        crawler._start_time = noisy.datetime.datetime.now()
+        crawler._start_time = time.monotonic()
         crawler._links = ["https://a.example/start"]
         body = b'<a href="https://a.example/1">1</a><a href="https://a.example/2">2</a>'
         with (
             mock.patch.object(crawler, "_request", return_value=make_response(body)) as mock_request,
             mock.patch("noisy.time.sleep") as mock_sleep,
+            mock.patch.object(crawler, "_extract_urls", wraps=crawler._extract_urls) as extract_spy,
         ):
             crawler._browse_from_links()
-        # depth 0 and 1 browsed, recursion stopped at max_depth=2
+        # depth 0 and 1 browsed, traversal stopped at max_depth=2
         assert mock_request.call_count == 2
         assert mock_sleep.call_count == 2
         assert crawler._links == ["https://a.example/1", "https://a.example/2"]
+        # regression test: each visited page is parsed exactly once
+        assert extract_spy.call_count == 2
 
     def test_dead_end_link_is_removed_and_blacklisted(self):
         crawler = make_crawler(max_depth=5)
-        crawler._start_time = noisy.datetime.datetime.now()
+        crawler._start_time = time.monotonic()
         crawler._links = ["https://a.example/only"]
         # a page with a single link is treated as a dead end
         body = b'<a href="https://a.example/other">x</a>'
@@ -94,7 +100,7 @@ class TestBrowseFromLinks:
 
     def test_raises_crawler_timed_out_when_timeout_reached(self):
         crawler = make_crawler(timeout=0)
-        crawler._start_time = noisy.datetime.datetime.now()
+        crawler._start_time = time.monotonic()
         crawler._links = ["https://a.example/page"]
         with pytest.raises(noisy.Crawler.CrawlerTimedOut):
             crawler._browse_from_links()
@@ -102,10 +108,12 @@ class TestBrowseFromLinks:
 
 class TestCrawlErrorHandling:
     def _crawl_with_side_effects(self, *side_effects: BaseException) -> noisy.Crawler:
-        """Runs crawl() where _request first raises the given errors, then the
-        crawler times out on the following iteration."""
-        crawler = make_crawler(timeout=0)
+        """Runs crawl() where _request first raises the given errors; the
+        timeout check is stubbed to allow one loop per error (plus one healthy
+        loop), then to report the timeout as reached."""
+        crawler = make_crawler(timeout=60)
         effects = iter(side_effects)
+        timeout_checks = itertools.chain([False] * (len(side_effects) + 1), itertools.repeat(True))
 
         def fake_request(url: str) -> requests.Response:
             try:
@@ -113,7 +121,11 @@ class TestCrawlErrorHandling:
             except StopIteration:
                 return make_response(b'<a href="https://a.example/1">1</a><a href="https://a.example/2">2</a>')
 
-        with mock.patch.object(crawler, "_request", side_effect=fake_request), mock.patch("noisy.time.sleep"):
+        with (
+            mock.patch.object(crawler, "_request", side_effect=fake_request),
+            mock.patch.object(crawler, "_is_timeout_reached", side_effect=timeout_checks),
+            mock.patch("noisy.time.sleep"),
+        ):
             crawler.crawl()
         return crawler
 

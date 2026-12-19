@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -91,6 +92,60 @@ class TestMain:
             pytest.raises(FileNotFoundError),
         ):
             noisy.main()
+
+
+class TestConfigErrors:
+    def test_empty_root_urls_exits_with_a_clear_error(self, tmp_path: Path, caplog: pytest.LogCaptureFixture):
+        config_path = tmp_path / "empty-roots.json"
+        config: dict[str, Any] = {
+            "max_depth": 3,
+            "min_sleep": 0,
+            "max_sleep": 1,
+            "timeout": False,
+            "root_urls": [],
+            "blacklisted_urls": [],
+            "user_agents": ["test-agent"],
+        }
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        with (
+            mock.patch.object(sys, "argv", ["noisy", "--config", str(config_path)]),
+            mock.patch.object(noisy.logging, "basicConfig"),
+            caplog.at_level(logging.ERROR),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            noisy.main()
+        assert exc_info.value.code == 1
+        assert any("root_urls" in message for message in caplog.messages)
+
+
+class TestGracefulShutdown:
+    def test_sigterm_handler_raises_keyboard_interrupt(self):
+        with pytest.raises(KeyboardInterrupt):
+            noisy._handle_stop_signal(signal.SIGTERM, None)
+
+    def test_main_registers_sigterm_handler(self, config_file: Path):
+        with (
+            mock.patch.object(sys, "argv", ["noisy", "--config", str(config_file)]),
+            mock.patch.object(noisy.Crawler, "crawl", lambda self: None),
+            mock.patch.object(noisy.logging, "basicConfig"),
+            mock.patch("noisy.signal.signal") as mock_signal,
+        ):
+            noisy.main()
+        mock_signal.assert_called_once_with(signal.SIGTERM, noisy._handle_stop_signal)
+
+    def test_keyboard_interrupt_shuts_down_cleanly(self, config_file: Path, caplog: pytest.LogCaptureFixture):
+        def interrupted_crawl(self: noisy.Crawler) -> None:
+            raise KeyboardInterrupt
+
+        with (
+            mock.patch.object(sys, "argv", ["noisy", "--config", str(config_file)]),
+            mock.patch.object(noisy.Crawler, "crawl", interrupted_crawl),
+            mock.patch.object(noisy.logging, "basicConfig"),
+            caplog.at_level(logging.INFO),
+        ):
+            noisy.main()  # must not propagate KeyboardInterrupt
+        assert any("shutting down" in message for message in caplog.messages)
 
 
 class TestCliSmoke:
