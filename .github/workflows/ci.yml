@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (Ruff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install dependencies
+        run: python -m pip install -e ".[dev]"
+      - name: Ruff lint
+        run: ruff check --output-format=github .
+      - name: Ruff format check
+        run: ruff format --check .
+
+  test:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install dependencies
+        run: python -m pip install -e ".[dev]"
+      - name: Run tests with coverage
+        run: python -m pytest --cov=noisy --cov-report=term-missing
+      - name: Run unittest suite directly
+        run: python -m unittest discover -s tests -v
+
+  build:
+    name: Build & CLI smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check dist/*
+      - name: Install built wheel
+        run: python -m pip install dist/*.whl
+      - name: CLI smoke test (--help)
+        run: |
+          noisy --help
+          python -c "import noisy; noisy.Crawler()"
+      - name: CLI smoke test against a local HTTP server
+        run: |
+          cat > /tmp/smoke-config.json <<'EOF'
+          {
+            "max_depth": 10,
+            "min_sleep": 0,
+            "max_sleep": 1,
+            "timeout": false,
+            "root_urls": ["http://127.0.0.1:8808/hub1.html"],
+            "blacklisted_urls": [],
+            "user_agents": ["noisy-ci-smoke-test"]
+          }
+          EOF
+          mkdir /tmp/smoke-site
+          echo '<a href="/hub2.html">2</a> <a href="/hub1.html">1</a>' > /tmp/smoke-site/hub1.html
+          echo '<a href="/hub1.html">1</a> <a href="/hub2.html">2</a>' > /tmp/smoke-site/hub2.html
+          python -m http.server 8808 --bind 127.0.0.1 --directory /tmp/smoke-site &
+          SERVER_PID=$!
+          sleep 1
+          timeout 60 noisy --config /tmp/smoke-config.json --timeout 10 --log debug
+          kill "$SERVER_PID"
