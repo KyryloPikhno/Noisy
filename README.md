@@ -56,6 +56,15 @@ options:
 ```
 only the config file argument is required.
 
+### Reliability behavior
+
+- **Timeout.** `--timeout` (or the `timeout` config key) is honored on every path, including unreachable root URLs, pages without links and mid-download of a slow response body, and is measured with a monotonic clock, so wall-clock changes (NTP sync, DST) cannot stall or kill the crawler. With `"timeout": false` the crawler runs until interrupted. One known limitation: a single in-flight request (including its redirect chain) can overshoot the deadline by up to its own network timeout (5 seconds per hop), since `requests` offers no overall deadline for a request.
+- **Pacing.** The crawler sleeps between `min_sleep` and `max_sleep` seconds after each visited page. A failing or link-less root URL is retried after at least 1 second even when the sleeps are configured to zero, so a dead URL is never hammered in a tight loop. `min_sleep` equal to `max_sleep` is allowed (a fixed pace).
+- **Rate limiting.** An HTTP `429 Too Many Requests` answer is honored: the crawler pauses for the `Retry-After` duration — both the numeric and the HTTP-date form are understood — capped at 10 seconds and by the remaining timeout, and blacklists the URL, so it is never retried earlier than the server asked (it is not retried at all).
+- **Response size.** Response bodies are streamed and truncated at 5 MiB of decoded (decompressed) content, so neither a huge page nor a compressed bomb can exhaust memory.
+- **Errors.** Malformed URLs, connection failures, redirects and HTTP error statuses are handled gracefully: the offending link is blacklisted and crawling continues. An empty `root_urls` list is reported as a configuration error at startup.
+- **Shutdown.** `SIGINT` (Ctrl-C) and `SIGTERM` both shut the crawler down cleanly.
+
 ###  Output
 ```
 $ docker run -it noisy --config config.json --log debug

@@ -1,8 +1,10 @@
 """Unit tests for noisy.py. All HTTP interaction is mocked."""
 
+import itertools
 import json
 import logging
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -115,9 +117,24 @@ class RequestTests(unittest.TestCase):
     def test_request_uses_configured_user_agent_and_timeout(self):
         crawler = noisy.Crawler()
         crawler.set_config(make_config())
-        with mock.patch("noisy.requests.get") as mock_get:
+        response = make_response(b"<html></html>")
+        with mock.patch("noisy.requests.get", return_value=response) as mock_get:
+            result = crawler._request("https://example.com")
+        mock_get.assert_called_once_with(
+            "https://example.com", headers={"user-agent": "test-agent"}, timeout=5, stream=True
+        )
+        self.assertEqual(result.content, b"<html></html>")
+
+    def test_request_raises_on_http_error_status(self):
+        crawler = noisy.Crawler()
+        crawler.set_config(make_config())
+        response = make_response(b"<html>oops</html>")
+        response.status_code = 500
+        with (
+            mock.patch("noisy.requests.get", return_value=response),
+            self.assertRaises(requests.exceptions.HTTPError),
+        ):
             crawler._request("https://example.com")
-        mock_get.assert_called_once_with("https://example.com", headers={"user-agent": "test-agent"}, timeout=5)
 
 
 class RemoveAndBlacklistTests(unittest.TestCase):
@@ -140,14 +157,30 @@ class TimeoutTests(unittest.TestCase):
     def test_timeout_reached(self):
         crawler = noisy.Crawler()
         crawler.set_config(make_config(timeout=0))
-        crawler._start_time = noisy.datetime.datetime.now()
+        crawler._start_time = time.monotonic()
         self.assertTrue(crawler._is_timeout_reached())
 
     def test_timeout_not_yet_reached(self):
         crawler = noisy.Crawler()
         crawler.set_config(make_config(timeout=3600))
-        crawler._start_time = noisy.datetime.datetime.now()
+        crawler._start_time = time.monotonic()
         self.assertFalse(crawler._is_timeout_reached())
+
+    def test_timeout_configured_but_crawl_not_started(self):
+        crawler = noisy.Crawler()
+        crawler.set_config(make_config(timeout=5))
+        self.assertFalse(crawler._is_timeout_reached())
+
+    def test_timeout_uses_monotonic_clock(self):
+        # regression test: the timeout must come from time.monotonic(), so a
+        # wall-clock jump (NTP sync, DST) can never stall or kill the crawler
+        crawler = noisy.Crawler()
+        crawler.set_config(make_config(timeout=10))
+        crawler._start_time = 1000.0
+        with mock.patch("noisy.time.monotonic", return_value=1005.0):
+            self.assertFalse(crawler._is_timeout_reached())
+        with mock.patch("noisy.time.monotonic", return_value=1010.0):
+            self.assertTrue(crawler._is_timeout_reached())
 
 
 class ConfigTests(unittest.TestCase):
@@ -173,6 +206,7 @@ def make_response(content: bytes, content_type: str = "text/html") -> requests.R
     response = requests.Response()
     response.status_code = 200
     response._content = content
+    response._content_consumed = True  # lets iter_content() replay the canned body
     response.headers["Content-Type"] = content_type
     response.encoding = requests.utils.get_encoding_from_headers(response.headers)
     return response
@@ -210,7 +244,7 @@ class CrawlTests(unittest.TestCase):
     def test_browse_blacklists_failing_links(self):
         crawler = noisy.Crawler()
         crawler.set_config(make_config(max_depth=5))
-        crawler._start_time = noisy.datetime.datetime.now()
+        crawler._start_time = time.monotonic()
         crawler._links = ["https://dead.example/page"]
         with mock.patch.object(crawler, "_request", side_effect=requests.exceptions.ConnectionError):
             crawler._browse_from_links()
@@ -219,7 +253,7 @@ class CrawlTests(unittest.TestCase):
 
     def test_crawl_logs_warning_on_root_url_error(self):
         crawler = noisy.Crawler()
-        crawler.set_config(make_config(timeout=0))
+        crawler.set_config(make_config(timeout=10))
         responses = iter(
             [
                 requests.exceptions.ConnectionError(),
@@ -236,6 +270,10 @@ class CrawlTests(unittest.TestCase):
         with (
             mock.patch.object(crawler, "_request", side_effect=request),
             mock.patch("noisy.time.sleep"),
+            # let crawl() loop twice, then report the timeout as reached
+            mock.patch.object(
+                crawler, "_is_timeout_reached", side_effect=itertools.chain([False, False], itertools.repeat(True))
+            ),
             self.assertLogs(level=logging.WARNING) as logs,
         ):
             crawler.crawl()
