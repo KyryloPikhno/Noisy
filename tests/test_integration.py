@@ -274,3 +274,69 @@ class TestReliabilityRegressions:
         # the links sit past the decoded cap, so the page reads as link-less
         assert any("/gz" in path for path in site.requested_paths)
         assert any("/gz" in url for url in crawler._config["blacklisted_urls"])
+
+
+class TestCrawlStatistics:
+    def test_requests_successes_and_redirects_are_counted(self, site: LocalSite):
+        site.add_redirect("/start", "/")
+        site.add_hub_pages()
+
+        crawler = make_crawler(site, root_urls=[site.base_url + "/start"])
+        run_crawl(crawler)
+
+        stats = crawler.stats
+        # every request the server saw is counted, and exactly once
+        assert stats.requests_sent == len(site.requests)
+        assert stats.redirects_followed >= 1
+        assert stats.successful_pages >= 1
+        assert stats.robots_fetches >= 1
+        # pages are a subset of requests: redirect hops and robots.txt
+        # fetches are counted separately, never as pages
+        assert stats.pages_attempted < stats.requests_sent
+
+    def test_every_attempted_page_has_exactly_one_outcome(self, site: LocalSite):
+        site.add_redirect("/start", "/")
+        site.add_hub_pages()
+        site.add_page("/robots.txt", "User-agent: *\nDisallow: /nothing")
+
+        crawler = make_crawler(site, root_urls=[site.base_url + "/start"])
+        run_crawl(crawler)
+
+        stats = crawler.stats
+        outcomes = stats.successful_pages + stats.failed_pages + stats.blocked_pages
+        # the global timeout may abort at most the one in-flight page mid-read,
+        # which then counts as attempted without an outcome
+        assert outcomes <= stats.pages_attempted <= outcomes + 1
+
+    def test_failed_fetches_are_counted(self, site: LocalSite):
+        # the two target links 404; the hub pages keep the root itself healthy
+        site.add_root_targeting("/missing?a", "/missing?b")
+
+        crawler = make_crawler(site)
+        run_crawl(crawler)
+
+        assert crawler.stats.failed_pages >= 1
+        assert crawler.stats.successful_pages >= 1  # the root page itself
+
+    def test_missing_robots_txt_is_not_a_failed_page(self, site: LocalSite):
+        # the default LocalSite answers 404 for /robots.txt; that is a normal,
+        # allowed-by-convention answer and must not show up as a page failure
+        site.add_hub_pages()
+
+        crawler = make_crawler(site)
+        run_crawl(crawler)
+
+        assert crawler.stats.robots_fetches >= 1
+        assert crawler.stats.failed_pages == 0
+
+    def test_robots_blocked_fetches_are_counted(self, site: LocalSite):
+        site.add_page("/robots.txt", "User-agent: *\nDisallow: /secret")
+        site.add_root_targeting("/secret?a", "/secret?b")
+
+        crawler = make_crawler(site)
+        run_crawl(crawler)
+
+        assert crawler.stats.blocked_pages >= 1
+        assert not any("/secret" in path for path in site.requested_paths if path != "/robots.txt"), (
+            "a robots.txt-disallowed page was fetched anyway"
+        )

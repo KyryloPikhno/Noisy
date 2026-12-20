@@ -7,7 +7,9 @@ Licensed under the GNU GPLv3 License, see the LICENSE file for details.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime
+import importlib.metadata
 import ipaddress
 import json
 import logging
@@ -16,8 +18,10 @@ import re
 import signal
 import socket
 import time
+import tomllib
 from email.utils import parsedate_to_datetime
 from http.cookiejar import DefaultCookiePolicy
+from pathlib import Path
 from types import FrameType
 from typing import Any, NoReturn
 from urllib import robotparser
@@ -61,6 +65,54 @@ ROBOTS_CACHE_TTL = 24 * 60 * 60  # seconds
 _STREAM_CHUNK_SIZE = 64 * 1024
 
 _ALLOWED_SCHEMES = ("http", "https")
+
+# Exit codes of the command line interface (documented in --help):
+# argparse itself exits with EXIT_USAGE on command-line usage errors.
+EXIT_SUCCESS = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+
+
+def _resolve_version() -> str:
+    """
+    Returns the version of noisy from existing project metadata. A source
+    checkout wins: when a pyproject.toml for the "noisy" project sits next
+    to this file, its version describes the code actually running, even if
+    a different noisy version is installed. Otherwise the installed
+    package's metadata is used, and "unknown" when neither can be read.
+    """
+    try:
+        pyproject = Path(__file__).resolve().with_name("pyproject.toml")
+        with pyproject.open("rb") as handle:
+            project = tomllib.load(handle)["project"]
+        if project["name"] == "noisy":
+            return str(project["version"])
+    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
+        pass
+    try:
+        return importlib.metadata.version("noisy")
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
+
+
+@dataclasses.dataclass
+class CrawlStats:
+    """Counters of what a crawl actually did, reported by --stats.
+
+    "Pages" are the fetch attempts of root URLs and discovered links; each
+    attempt ends as exactly one of successful, failed or blocked (unless the
+    global timeout aborts it mid-flight). robots.txt lookups and redirect
+    hops are deliberately kept out of the page counters — they only show in
+    requests_sent and in their own counters — so no event is double-counted.
+    """
+
+    requests_sent: int = 0  # every HTTP request sent (pages, redirect hops, robots.txt)
+    pages_attempted: int = 0  # fetch attempts of root URLs and discovered links
+    successful_pages: int = 0  # page fetches whose body was read
+    failed_pages: int = 0  # page fetches that ended in a network/HTTP error
+    blocked_pages: int = 0  # page fetches refused by a security policy
+    redirects_followed: int = 0  # redirect hops that were followed
+    robots_fetches: int = 0  # robots.txt fetch attempts (cache misses)
 
 
 class BlockedRequestError(requests.exceptions.ConnectionError):
@@ -330,6 +382,7 @@ class Crawler:
         self._config: dict[str, Any] = {}
         self._links: list[str] = []
         self._start_time: float | None = None
+        self.stats = CrawlStats()
         self._allow_non_public_destinations = allow_non_public_destinations
         self._robots_cache: dict[tuple[str, str, int | None], tuple[robotparser.RobotFileParser, float]] = {}
         # per-origin monotonic deadlines before which a 429'd origin's root
@@ -354,18 +407,32 @@ class Crawler:
         before any connection is made. The body is streamed and truncated at
         MAX_RESPONSE_SIZE; HTTP error statuses raise, and a 429 answer is
         honored with a bounded Retry-After pause before raising. This applies
-        to root URLs and discovered links alike.
+        to root URLs and discovered links alike. Each call counts as one
+        attempted page in the crawl statistics, ending as blocked (refused
+        by a security policy), failed (any other error) or successful.
         :param url: the url to visit
         :return: the response Requests object, with its (possibly truncated)
                  body already read and the connection released
         """
-        return self._perform_get(url)
+        self.stats.pages_attempted += 1
+        try:
+            response = self._perform_get(url)
+        except BlockedRequestError:
+            self.stats.blocked_pages += 1
+            raise
+        except (requests.exceptions.RequestException, LocationParseError, ValueError):
+            self.stats.failed_pages += 1
+            raise
+        self.stats.successful_pages += 1
+        return response
 
     def _perform_get(self, url: str, *, check_robots: bool = True) -> requests.Response:
         """
         Performs a GET request, following redirects manually so that every
         hop is re-validated against the security policies before a
-        connection to it is attempted.
+        connection to it is attempted. Counts every request actually sent
+        and every redirect hop followed in the crawl statistics (robots.txt
+        fetches included); page outcomes are counted by _request.
         :param url: the URL to fetch
         :param check_robots: whether to honor robots.txt (disabled only for
                              fetching robots.txt itself)
@@ -386,6 +453,7 @@ class Crawler:
             response = self._session.get(
                 url, headers=headers, timeout=REQUEST_TIMEOUT, stream=True, allow_redirects=False
             )
+            self.stats.requests_sent += 1
             try:
                 if response.is_redirect or response.is_permanent_redirect:
                     redirects_followed += 1
@@ -393,6 +461,7 @@ class Crawler:
                         raise requests.exceptions.TooManyRedirects(
                             f"gave up after {MAX_REDIRECTS} redirects fetching {_redact_url(url)}"
                         )
+                    self.stats.redirects_followed += 1
                     # the next hop is validated at the top of the loop
                     url = urljoin(url, response.headers["location"])
                     continue
@@ -531,6 +600,7 @@ class Crawler:
         the next request to the host re-checks robots.txt.
         :return: the parser and whether its verdict may be cached
         """
+        self.stats.robots_fetches += 1
         parser = robotparser.RobotFileParser()
         host_for_url = f"[{host}]" if ":" in host else host
         origin = f"{scheme}://{host_for_url}" if port is None else f"{scheme}://{host_for_url}:{port}"
@@ -1014,42 +1084,211 @@ def _handle_stop_signal(signum: int, frame: FrameType | None) -> None:
     raise KeyboardInterrupt
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--log", metavar="LEVEL", type=str, help="logging level", default="info")
-    parser.add_argument("--config", metavar="FILE", required=True, type=str, help="config file")
+_LOG_LEVEL_NAMES = ("debug", "info", "warning", "error", "critical")
+# long-standing aliases of the logging module, kept for backward compatibility
+_LOG_LEVEL_ALIASES = {"warn": "warning", "fatal": "critical"}
+
+
+def _log_level(text: str) -> str:
+    """argparse type for --log: a canonical level name, case-insensitively,
+    with the historical "warn" and "fatal" aliases still accepted."""
+    name = text.lower()
+    name = _LOG_LEVEL_ALIASES.get(name, name)
+    if name not in _LOG_LEVEL_NAMES:
+        valid = ", ".join((*_LOG_LEVEL_NAMES, *_LOG_LEVEL_ALIASES))
+        raise argparse.ArgumentTypeError(f"invalid level: {text!r} (choose from {valid})")
+    return name
+
+
+_CLI_DESCRIPTION = """\
+Generate random HTTP/DNS traffic noise by crawling the public web, starting
+from the root URLs of the configuration file."""
+
+_CLI_EPILOG = """\
+examples:
+  noisy --config config.json                     run until interrupted (Ctrl-C)
+  noisy --config config.json --timeout 300       stop after five minutes
+  noisy --config config.json --stats             print run statistics at the end
+  noisy --config config.json --validate-config   check the config file and exit
+  noisy --config config.json --dry-run           show what would run; no network activity
+  noisy --config config.json -q --timeout 3600   an hour of noise, warnings and errors only
+  noisy --config config.json -v                  detailed debug logging
+
+exit codes:
+  0  clean run (timeout reached, or stopped by Ctrl-C / SIGTERM)
+  1  configuration or runtime error
+  2  command-line usage error
+"""
+
+
+def _positive_int(text: str) -> int:
+    """argparse type for --timeout: a whole number of seconds >= 1."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive number of seconds, got {value}")
+    return value
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="noisy",
+        description=_CLI_DESCRIPTION,
+        epilog=_CLI_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {_resolve_version()}")
+    parser.add_argument("--config", metavar="FILE", required=True, help="path to the JSON configuration file")
     parser.add_argument(
         "--timeout",
         metavar="SECONDS",
-        required=False,
-        type=int,
-        help="for how long the crawler should be running, in seconds",
-        default=False,
+        type=_positive_int,
+        default=None,
+        help="stop crawling after this many seconds (overrides the config file's timeout)",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--log",
+        metavar="LEVEL",
+        type=_log_level,
+        default=None,
+        help=f"logging level: {', '.join(_LOG_LEVEL_NAMES)} (default: info)",
+    )
+    verbosity = parser.add_mutually_exclusive_group()
+    verbosity.add_argument(
+        "-q", "--quiet", action="store_true", help="suppress non-essential output (warnings and errors only)"
+    )
+    verbosity.add_argument("-v", "--verbose", action="store_true", help="enable detailed debug logging")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--validate-config",
+        action="store_true",
+        help="validate the configuration and exit; no network activity (not even DNS lookups)",
+    )
+    mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="show the effective configuration (sensitive values redacted) and exit; no network activity",
+    )
+    parser.add_argument(
+        "--stats",
+        action="store_true",
+        help="print final run statistics when the crawl ends (elapsed time, requests sent, page successes, "
+        "failures and blocked URLs, redirects, robots.txt fetches)",
+    )
+    return parser
 
-    level = getattr(logging, args.log.upper())
-    logging.basicConfig(level=level)
+
+def _check_argument_conflicts(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Rejects (exit code 2) argument combinations that argparse's
+    mutually-exclusive groups cannot express."""
+    if args.log is not None and (args.quiet or args.verbose):
+        parser.error("argument --log: not allowed with --quiet or --verbose")
+    if args.stats and (args.validate_config or args.dry_run):
+        parser.error("argument --stats: not allowed with --validate-config or --dry-run (no requests are made)")
+
+
+def _resolve_log_level(args: argparse.Namespace) -> int:
+    if args.verbose:
+        return logging.DEBUG
+    if args.quiet:
+        return logging.WARNING
+    return getattr(logging, (args.log or "info").upper())
+
+
+def _format_effective_config(config: dict[str, Any], args: argparse.Namespace) -> str:
+    """
+    Renders the effective configuration for --dry-run. Sensitive data is
+    redacted: root URLs lose credentials, query strings and fragments, and
+    blacklist entries (which may carry tokens) are only counted.
+    """
+    root_urls = config["root_urls"]
+    allowed_domains = config.get("allowed_domains")
+    timeout = config["timeout"]
+    if timeout is False:
+        timeout_text = "none (run until interrupted)"
+    else:
+        timeout_text = f"{timeout} seconds" + (" (from --timeout)" if args.timeout is not None else "")
+    lines = [
+        f"noisy {_resolve_version()} dry run: no network requests will be made",
+        "",
+        f"config file:       {args.config}",
+        f"root URLs ({len(root_urls)}):",
+        *(f"  {_redact_url(url)}" for url in root_urls),
+        f"allowed domains:   {', '.join(allowed_domains) if allowed_domains else 'any public domain'}",
+        f"blacklisted URLs:  {len(config['blacklisted_urls'])} entries (values not shown)",
+        f"user agents:       {len(config['user_agents'])} entries (picked at random per request)",
+        f"max depth:         {config['max_depth']}",
+        f"sleep per request: {config['min_sleep']} to {config['max_sleep']} seconds",
+        f"timeout:           {timeout_text}",
+        f"log level:         {logging.getLevelName(_resolve_log_level(args)).lower()}",
+        "security:          public destinations only, robots.txt honored, TLS verification on",
+    ]
+    return "\n".join(lines)
+
+
+def _format_stats(stats: CrawlStats, elapsed: float) -> str:
+    """Renders the final runtime statistics for --stats. HTTP requests count
+    everything sent on the wire; the page counters classify each attempted
+    page fetch by its outcome, with redirect hops and robots.txt lookups
+    reported separately so nothing is double-counted."""
+    lines = [
+        "run statistics:",
+        f"  elapsed time:            {elapsed:.1f} seconds",
+        f"  HTTP requests sent:      {stats.requests_sent} (pages, redirect hops and robots.txt)",
+        f"  page fetches attempted:  {stats.pages_attempted}",
+        f"    successful:            {stats.successful_pages}",
+        f"    failed:                {stats.failed_pages}",
+        f"    blocked by policy:     {stats.blocked_pages}",
+        f"  redirects followed:      {stats.redirects_followed}",
+        f"  robots.txt fetches:      {stats.robots_fetches}",
+    ]
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    _check_argument_conflicts(parser, args)
+
+    logging.basicConfig(level=_resolve_log_level(args))
 
     crawler = Crawler()
     try:
         try:
             crawler.load_config_file(args.config)
-            if args.timeout:
+            if args.timeout is not None:
                 crawler.set_option("timeout", args.timeout)
+        except OSError as error:
+            logging.error("could not read the config file %s: %s", args.config, error.strerror or error)
+            raise SystemExit(EXIT_ERROR) from error
+        except json.JSONDecodeError as error:
+            logging.error("the config file %s is not valid JSON: %s", args.config, error)
+            raise SystemExit(EXIT_ERROR) from error
         except ValueError as error:
-            # covers configuration errors and malformed JSON config files
             logging.error("%s", error)
-            raise SystemExit(1) from error
+            raise SystemExit(EXIT_ERROR) from error
+
+        if args.validate_config:
+            print(f"OK: {args.config} is a valid noisy configuration")
+            return
+        if args.dry_run:
+            print(_format_effective_config(crawler._config, args))
+            return
 
         signal.signal(signal.SIGTERM, _handle_stop_signal)
+        started = time.monotonic()
         try:
             crawler.crawl()
         except KeyboardInterrupt:
             logging.info("Interrupted, shutting down")
         except ValueError as error:
             logging.error("%s", error)
-            raise SystemExit(1) from error
+            raise SystemExit(EXIT_ERROR) from error
+        finally:
+            if args.stats:
+                print(_format_stats(crawler.stats, time.monotonic() - started))
     finally:
         crawler.close()
 
