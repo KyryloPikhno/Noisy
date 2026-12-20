@@ -1,12 +1,10 @@
 # Examples
 
-## Run multiple containers using `docker-compose`
+## Run multiple containers using Docker Compose
 
-`docker-compose` is useful if you want to run more than one container at the same time, to generate more noise. To do so, simply run the following commands:
+Compose is useful if you want to run more than one container at the same time, to generate more noise. The compose file now lives in the repository root (`compose.yaml`) with hardened security defaults:
 ```
-$ cd examples/docker-compose
-$ docker-compose build
-$ docker-compose up --scale noisy=<number-of-containers>
+$ docker compose up --build --scale noisy=<number-of-containers>
 ```
 
 ## Set noisy to run automatically via systemd

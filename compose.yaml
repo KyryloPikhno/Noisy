@@ -1,0 +1,17 @@
+services:
+  noisy:
+    build: .
+    image: noisy
+    # The app needs no privileges, no writable filesystem and no inbound
+    # ports; it only makes outbound HTTP(S)/DNS requests.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    # To use your own configuration, mount it read-only over the default:
+    # volumes:
+    #   - ./config.json:/app/config.json:ro
+    # Extra CLI arguments go here, e.g.:
+    # command: ["--config", "/app/config.json", "--log", "debug"]
