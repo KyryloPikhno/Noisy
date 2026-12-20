@@ -1,4 +1,4 @@
-"""Tests for the command line interface (noisy.main).
+"""Tests for the command line interface (noisy.cli.main).
 
 In-process tests drive noisy.main() directly (with crawl() stubbed where a
 real crawl is not wanted); the subprocess tests at the bottom exercise the
@@ -78,7 +78,7 @@ def run_main(argv: list[str]) -> list[noisy.Crawler]:
     with (
         mock.patch.object(sys, "argv", ["noisy", *argv]),
         mock.patch.object(noisy.Crawler, "crawl", fake_crawl),
-        mock.patch.object(noisy.logging, "basicConfig"),
+        mock.patch.object(noisy.cli.logging, "basicConfig"),
     ):
         noisy.main()
     return crawlers
@@ -105,7 +105,7 @@ class TestMain:
     def test_main_accepts_an_explicit_argv(self, config_file: Path, capsys: pytest.CaptureFixture[str]):
         with (
             mock.patch.object(noisy.Crawler, "crawl", lambda self: None),
-            mock.patch.object(noisy.logging, "basicConfig"),
+            mock.patch.object(noisy.cli.logging, "basicConfig"),
         ):
             noisy.main(["--config", str(config_file)])
         # nothing printed: stats were not requested
@@ -117,7 +117,7 @@ class TestLogLevels:
         with (
             mock.patch.object(sys, "argv", ["noisy", "--config", str(config_file), "--log", "debug"]),
             mock.patch.object(noisy.Crawler, "crawl", lambda self: None),
-            mock.patch.object(noisy.logging, "basicConfig") as mock_basic_config,
+            mock.patch.object(noisy.cli.logging, "basicConfig") as mock_basic_config,
         ):
             noisy.main()
         mock_basic_config.assert_called_once_with(level=logging.DEBUG)
@@ -125,7 +125,7 @@ class TestLogLevels:
     def test_log_level_is_case_insensitive(self, config_file: Path):
         with (
             mock.patch.object(noisy.Crawler, "crawl", lambda self: None),
-            mock.patch.object(noisy.logging, "basicConfig") as mock_basic_config,
+            mock.patch.object(noisy.cli.logging, "basicConfig") as mock_basic_config,
         ):
             noisy.main(["--config", str(config_file), "--log", "WARNING"])
         mock_basic_config.assert_called_once_with(level=logging.WARNING)
@@ -133,7 +133,7 @@ class TestLogLevels:
     def test_default_log_level_is_info(self, config_file: Path):
         with (
             mock.patch.object(noisy.Crawler, "crawl", lambda self: None),
-            mock.patch.object(noisy.logging, "basicConfig") as mock_basic_config,
+            mock.patch.object(noisy.cli.logging, "basicConfig") as mock_basic_config,
         ):
             noisy.main(["--config", str(config_file)])
         mock_basic_config.assert_called_once_with(level=logging.INFO)
@@ -141,7 +141,7 @@ class TestLogLevels:
     def test_quiet_raises_the_level_to_warning(self, config_file: Path):
         with (
             mock.patch.object(noisy.Crawler, "crawl", lambda self: None),
-            mock.patch.object(noisy.logging, "basicConfig") as mock_basic_config,
+            mock.patch.object(noisy.cli.logging, "basicConfig") as mock_basic_config,
         ):
             noisy.main(["--config", str(config_file), "--quiet"])
         mock_basic_config.assert_called_once_with(level=logging.WARNING)
@@ -149,7 +149,7 @@ class TestLogLevels:
     def test_verbose_lowers_the_level_to_debug(self, config_file: Path):
         with (
             mock.patch.object(noisy.Crawler, "crawl", lambda self: None),
-            mock.patch.object(noisy.logging, "basicConfig") as mock_basic_config,
+            mock.patch.object(noisy.cli.logging, "basicConfig") as mock_basic_config,
         ):
             noisy.main(["--config", str(config_file), "-v"])
         mock_basic_config.assert_called_once_with(level=logging.DEBUG)
@@ -163,7 +163,7 @@ class TestLogLevels:
         # getattr(logging, ...), which accepted logging's WARN/FATAL aliases
         with (
             mock.patch.object(noisy.Crawler, "crawl", lambda self: None),
-            mock.patch.object(noisy.logging, "basicConfig") as mock_basic_config,
+            mock.patch.object(noisy.cli.logging, "basicConfig") as mock_basic_config,
         ):
             noisy.main(["--config", str(config_file), "--log", alias])
         mock_basic_config.assert_called_once_with(level=level)
@@ -218,34 +218,34 @@ class TestVersion:
     def test_source_checkout_wins_over_an_installed_other_version(self, monkeypatch: pytest.MonkeyPatch):
         # running from a source checkout must report the checkout's version,
         # even when a different noisy version is installed in the environment
-        monkeypatch.setattr(noisy.importlib.metadata, "version", lambda name: "9.9.9")
-        assert noisy._resolve_version() == PYPROJECT_VERSION
+        monkeypatch.setattr(noisy.cli.importlib.metadata, "version", lambda name: "9.9.9")
+        assert noisy.cli.resolve_version() == PYPROJECT_VERSION
 
     def test_a_foreign_pyproject_is_ignored_in_favor_of_installed_metadata(self, monkeypatch: pytest.MonkeyPatch):
         # a pyproject.toml of some other project next to noisy.py is not
         # noisy's metadata and must not be trusted for the version
-        monkeypatch.setattr(noisy.tomllib, "load", lambda handle: {"project": {"name": "other", "version": "0.1"}})
-        monkeypatch.setattr(noisy.importlib.metadata, "version", lambda name: "9.9.9")
-        assert noisy._resolve_version() == "9.9.9"
+        monkeypatch.setattr(noisy.cli.tomllib, "load", lambda handle: {"project": {"name": "other", "version": "0.1"}})
+        monkeypatch.setattr(noisy.cli.importlib.metadata, "version", lambda name: "9.9.9")
+        assert noisy.cli.resolve_version() == "9.9.9"
 
     def test_version_falls_back_to_installed_metadata_without_a_pyproject(self, monkeypatch: pytest.MonkeyPatch):
         def unreadable(*args: object, **kwargs: object) -> None:
-            raise noisy.tomllib.TOMLDecodeError("broken", "", 0)
+            raise noisy.cli.tomllib.TOMLDecodeError("broken", "", 0)
 
-        monkeypatch.setattr(noisy.tomllib, "load", unreadable)
-        monkeypatch.setattr(noisy.importlib.metadata, "version", lambda name: "9.9.9")
-        assert noisy._resolve_version() == "9.9.9"
+        monkeypatch.setattr(noisy.cli.tomllib, "load", unreadable)
+        monkeypatch.setattr(noisy.cli.importlib.metadata, "version", lambda name: "9.9.9")
+        assert noisy.cli.resolve_version() == "9.9.9"
 
     def test_version_is_unknown_when_no_metadata_source_is_readable(self, monkeypatch: pytest.MonkeyPatch):
         def not_installed(name: str) -> str:
-            raise noisy.importlib.metadata.PackageNotFoundError(name)
+            raise noisy.cli.importlib.metadata.PackageNotFoundError(name)
 
         def unreadable(*args: object, **kwargs: object) -> None:
-            raise noisy.tomllib.TOMLDecodeError("broken", "", 0)
+            raise noisy.cli.tomllib.TOMLDecodeError("broken", "", 0)
 
-        monkeypatch.setattr(noisy.importlib.metadata, "version", not_installed)
-        monkeypatch.setattr(noisy.tomllib, "load", unreadable)
-        assert noisy._resolve_version() == "unknown"
+        monkeypatch.setattr(noisy.cli.importlib.metadata, "version", not_installed)
+        monkeypatch.setattr(noisy.cli.tomllib, "load", unreadable)
+        assert noisy.cli.resolve_version() == "unknown"
 
 
 class TestValidateConfig:
@@ -317,7 +317,7 @@ class TestConfigErrors:
     def test_empty_root_urls_exits_with_a_clear_error(self, tmp_path: Path, caplog: pytest.LogCaptureFixture):
         config_path = write_config(tmp_path, root_urls=[])
         with (
-            mock.patch.object(noisy.logging, "basicConfig"),
+            mock.patch.object(noisy.cli.logging, "basicConfig"),
             caplog.at_level(logging.ERROR),
             pytest.raises(SystemExit) as exc_info,
         ):
@@ -333,7 +333,7 @@ class TestConfigErrors:
 
         with (
             mock.patch.object(noisy.Crawler, "crawl", failing_crawl),
-            mock.patch.object(noisy.logging, "basicConfig"),
+            mock.patch.object(noisy.cli.logging, "basicConfig"),
             caplog.at_level(logging.ERROR),
             pytest.raises(SystemExit) as exc_info,
         ):
@@ -463,7 +463,7 @@ class TestStats:
             redirects_followed=5,
             robots_fetches=3,
         )
-        text = noisy._format_stats(stats, 12.34)
+        text = noisy.stats.format_stats(stats, 12.34)
         assert "elapsed time:            12.3 seconds" in text
         assert "HTTP requests sent:      14" in text
         assert "page fetches attempted:  9" in text
@@ -477,21 +477,21 @@ class TestStats:
 class TestGracefulShutdown:
     def test_sigterm_handler_raises_keyboard_interrupt(self):
         with pytest.raises(KeyboardInterrupt):
-            noisy._handle_stop_signal(signal.SIGTERM, None)
+            noisy.cli.handle_stop_signal(signal.SIGTERM, None)
 
     def test_main_registers_sigterm_handler(self, config_file: Path):
         with (
             mock.patch.object(sys, "argv", ["noisy", "--config", str(config_file)]),
             mock.patch.object(noisy.Crawler, "crawl", lambda self: None),
-            mock.patch.object(noisy.logging, "basicConfig"),
-            mock.patch("noisy.signal.signal") as mock_signal,
+            mock.patch.object(noisy.cli.logging, "basicConfig"),
+            mock.patch("noisy.cli.signal.signal") as mock_signal,
         ):
             noisy.main()
-        mock_signal.assert_called_once_with(signal.SIGTERM, noisy._handle_stop_signal)
+        mock_signal.assert_called_once_with(signal.SIGTERM, noisy.cli.handle_stop_signal)
 
     def test_no_signal_handler_is_installed_for_no_network_modes(self, config_file: Path, no_dns: None):
         with (
-            mock.patch("noisy.signal.signal") as mock_signal,
+            mock.patch("noisy.cli.signal.signal") as mock_signal,
             mock.patch.object(sys, "stdout"),
         ):  # silence the dry-run report
             noisy.main(["--config", str(config_file), "--dry-run"])
@@ -504,7 +504,7 @@ class TestGracefulShutdown:
         with (
             mock.patch.object(sys, "argv", ["noisy", "--config", str(config_file)]),
             mock.patch.object(noisy.Crawler, "crawl", interrupted_crawl),
-            mock.patch.object(noisy.logging, "basicConfig"),
+            mock.patch.object(noisy.cli.logging, "basicConfig"),
             caplog.at_level(logging.INFO),
         ):
             noisy.main()  # must not propagate KeyboardInterrupt
@@ -514,7 +514,7 @@ class TestGracefulShutdown:
         with (
             mock.patch.object(noisy.Crawler, "crawl", lambda self: None),
             mock.patch.object(noisy.Crawler, "close") as mock_close,
-            mock.patch.object(noisy.logging, "basicConfig"),
+            mock.patch.object(noisy.cli.logging, "basicConfig"),
         ):
             noisy.main(["--config", str(config_file)])
         mock_close.assert_called_once_with()

@@ -36,7 +36,7 @@ classifiers = [
 Homepage = "https://github.com/1tayH/noisy"
 
 [project.scripts]
-noisy = "noisy:main"
+noisy = "noisy.cli:main"
 
 [project.optional-dependencies]
 dev = [
@@ -46,7 +46,9 @@ dev = [
 ]
 
 [tool.setuptools]
-py-modules = ["noisy"]
+# only the package ships; the repo-root noisy.py is a compatibility launcher
+# for source checkouts and is deliberately not packaged
+packages = ["noisy"]
 
 [tool.ruff]
 line-length = 120

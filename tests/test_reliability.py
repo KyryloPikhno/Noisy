@@ -80,9 +80,9 @@ class TestGlobalTimeout:
         # 2nd loop check (past the deadline)
         clock = iter([0.0, 0.1, 0.2, 5.0])
         with (
-            mock.patch("noisy.time.monotonic", side_effect=clock),
+            mock.patch("noisy.crawler.time.monotonic", side_effect=clock),
             mock.patch.object(crawler, "_request", side_effect=requests.exceptions.ConnectionError) as mock_request,
-            mock.patch("noisy.time.sleep") as mock_sleep,
+            mock.patch("noisy.crawler.time.sleep") as mock_sleep,
         ):
             crawler.crawl()  # old code: infinite loop
         assert mock_request.call_count == 1
@@ -93,9 +93,9 @@ class TestGlobalTimeout:
         # crawl start, 1st loop check, dead-end-sleep bound, 2nd loop check
         clock = iter([0.0, 0.1, 0.2, 5.0])
         with (
-            mock.patch("noisy.time.monotonic", side_effect=clock),
+            mock.patch("noisy.crawler.time.monotonic", side_effect=clock),
             mock.patch.object(crawler, "_request", return_value=make_response(b"<html>no links</html>")),
-            mock.patch("noisy.time.sleep"),
+            mock.patch("noisy.crawler.time.sleep"),
         ):
             crawler.crawl()  # old code: infinite loop
 
@@ -114,7 +114,7 @@ class TestIterativeTraversal:
         crawler._links = ["https://a.example/start"]
         with (
             mock.patch.object(crawler, "_request", return_value=make_response(TWO_LINKS)) as mock_request,
-            mock.patch("noisy.time.sleep"),
+            mock.patch("noisy.crawler.time.sleep"),
         ):
             crawler._browse_from_links()  # old code: RecursionError
         assert mock_request.call_count == 5000
@@ -129,7 +129,7 @@ class TestSleepRange:
         crawler._links = ["https://a.example/start"]
         with (
             mock.patch.object(crawler, "_request", return_value=make_response(TWO_LINKS)),
-            mock.patch("noisy.time.sleep") as mock_sleep,
+            mock.patch("noisy.crawler.time.sleep") as mock_sleep,
         ):
             crawler._browse_from_links()  # old code: ValueError
         mock_sleep.assert_called_once_with(3.0)
@@ -141,7 +141,7 @@ class TestRateLimiting:
         response = make_response(b"", status_code=429, headers={"Retry-After": "2"})
         with (
             mock.patch.object(crawler._session, "get", return_value=response),
-            mock.patch("noisy.time.sleep") as mock_sleep,
+            mock.patch("noisy.crawler.time.sleep") as mock_sleep,
             pytest.raises(requests.exceptions.HTTPError),
         ):
             crawler._request("https://a.example/limited")
@@ -150,21 +150,21 @@ class TestRateLimiting:
     def test_retry_after_is_capped(self):
         crawler = make_crawler()
         response = make_response(b"", status_code=429, headers={"Retry-After": "99999"})
-        with mock.patch("noisy.time.sleep") as mock_sleep:
+        with mock.patch("noisy.crawler.time.sleep") as mock_sleep:
             crawler._backoff_on_rate_limit(response)
         mock_sleep.assert_called_once_with(noisy.RATE_LIMIT_BACKOFF_CAP)
 
     def test_unparsable_retry_after_falls_back_to_a_short_pause(self):
         crawler = make_crawler()
         response = make_response(b"", status_code=429, headers={"Retry-After": "soon"})
-        with mock.patch("noisy.time.sleep") as mock_sleep:
+        with mock.patch("noisy.crawler.time.sleep") as mock_sleep:
             crawler._backoff_on_rate_limit(response)
         mock_sleep.assert_called_once_with(1.0)
 
     def test_http_date_retry_after_in_the_past_means_no_pause(self):
         crawler = make_crawler()
         response = make_response(b"", status_code=429, headers={"Retry-After": "Fri, 31 Dec 1999 23:59:59 GMT"})
-        with mock.patch("noisy.time.sleep") as mock_sleep:
+        with mock.patch("noisy.crawler.time.sleep") as mock_sleep:
             crawler._backoff_on_rate_limit(response)
         mock_sleep.assert_called_once_with(0.0)
 
@@ -172,7 +172,7 @@ class TestRateLimiting:
         crawler = make_crawler()
         retry_at = datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=1)
         response = make_response(b"", status_code=429, headers={"Retry-After": format_datetime(retry_at)})
-        with mock.patch("noisy.time.sleep") as mock_sleep:
+        with mock.patch("noisy.crawler.time.sleep") as mock_sleep:
             crawler._backoff_on_rate_limit(response)
         mock_sleep.assert_called_once_with(noisy.RATE_LIMIT_BACKOFF_CAP)
 
@@ -181,8 +181,8 @@ class TestRateLimiting:
         crawler._start_time = 0.0
         response = make_response(b"", status_code=429, headers={"Retry-After": "8"})
         with (
-            mock.patch("noisy.time.monotonic", return_value=7.0),  # 3s left
-            mock.patch("noisy.time.sleep") as mock_sleep,
+            mock.patch("noisy.crawler.time.monotonic", return_value=7.0),  # 3s left
+            mock.patch("noisy.crawler.time.sleep") as mock_sleep,
         ):
             crawler._backoff_on_rate_limit(response)
         mock_sleep.assert_called_once_with(3.0)
@@ -194,7 +194,7 @@ class TestResponseSizeLimit:
         big_body = b"x" * 5000
         with (
             mock.patch.object(crawler._session, "get", return_value=make_response(big_body)),
-            mock.patch.object(noisy, "MAX_RESPONSE_SIZE", 1000),
+            mock.patch.object(noisy.crawler, "MAX_RESPONSE_SIZE", 1000),
         ):
             response = crawler._request("https://a.example/huge")
         assert len(response.content) == 1000
@@ -215,7 +215,7 @@ class TestRedirectsAndBadUrls:
         response = make_response(body, url="https://final.example/dir/")
         with (
             mock.patch.object(crawler, "_request", return_value=response),
-            mock.patch("noisy.time.sleep"),
+            mock.patch("noisy.crawler.time.sleep"),
         ):
             crawler._browse_from_links()
         assert crawler._links == ["https://final.example/dir/one", "https://final.example/dir/two"]
@@ -225,7 +225,7 @@ class TestRedirectsAndBadUrls:
         crawler._start_time = 0.0
         # requests rejects this URL while preparing it, before any connection
         crawler._links = ["http://[invalid-ipv6/"]
-        with mock.patch("noisy.time.sleep"):
+        with mock.patch("noisy.crawler.time.sleep"):
             crawler._browse_from_links()
         assert crawler._links == []
         assert "http://[invalid-ipv6/" in crawler._config["blacklisted_urls"]
@@ -255,7 +255,7 @@ class TestFailurePacing:
         with (
             mock.patch.object(crawler, "_request", side_effect=requests.exceptions.ConnectionError),
             mock.patch.object(crawler, "_is_timeout_reached", side_effect=[False, True]),
-            mock.patch("noisy.time.sleep") as mock_sleep,
+            mock.patch("noisy.crawler.time.sleep") as mock_sleep,
         ):
             crawler.crawl()
         mock_sleep.assert_called_once_with(noisy.MIN_FAILURE_PAUSE)
@@ -270,7 +270,7 @@ class TestStreamingTimeout:
         big_body = b"x" * 200_000
         with (
             mock.patch.object(crawler._session, "get", return_value=make_response(big_body)),
-            mock.patch("noisy.time.monotonic", return_value=100.0),  # deadline passed
+            mock.patch("noisy.crawler.time.monotonic", return_value=100.0),  # deadline passed
             pytest.raises(noisy.Crawler.CrawlerTimedOut),
         ):
             crawler._request("https://a.example/slow-drip")

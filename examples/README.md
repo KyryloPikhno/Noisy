@@ -10,8 +10,9 @@ $ docker compose up --build --scale noisy=<number-of-containers>
 ## Set noisy to run automatically via systemd
 
 You can use systemd to start noisy.py automatically on every boot. The provided
-example service assumes that you have the script copied to /opt/noisy and that
-noisy.py and config.json are readable by the 'noisy' user. You can change these
+example service assumes that you have the repository copied to /opt/noisy —
+the `noisy.py` launcher needs the `noisy/` package directory next to it — and
+that it and config.json are readable by the 'noisy' user. You can change these
 values to suit your needs.
 
 To configure the service:

@@ -1,7 +1,8 @@
 # Keep the build context minimal: ignore everything, then allow only the
 # files the image build actually needs.
 *
-!noisy.py
+!noisy
+noisy/__pycache__
 !pyproject.toml
 !requirements.txt
 !README.md
