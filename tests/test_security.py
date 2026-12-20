@@ -890,7 +890,7 @@ class TestRetryAfterCooldowns:
         with mock.patch("noisy.time.sleep") as mock_sleep:
             crawler._backoff_on_rate_limit(response)
         mock_sleep.assert_called_once_with(noisy.RATE_LIMIT_BACKOFF_CAP)  # the in-line pause stays bounded
-        deadline = crawler._origin_cooldowns[("https", "a.example", None)]
+        deadline = crawler._origin_cooldowns[("https", "a.example", 443)]
         assert deadline - time.monotonic() > 3000  # but the full duration is remembered
 
     def test_cooldowns_are_capped_against_hostile_headers(self):
@@ -898,13 +898,13 @@ class TestRetryAfterCooldowns:
         response = make_response(status_code=429, headers={"Retry-After": "999999"}, url="https://a.example/x")
         with mock.patch("noisy.time.sleep"):
             crawler._backoff_on_rate_limit(response)
-        deadline = crawler._origin_cooldowns[("https", "a.example", None)]
+        deadline = crawler._origin_cooldowns[("https", "a.example", 443)]
         assert deadline - time.monotonic() <= noisy.RATE_LIMIT_COOLDOWN_CAP + 1
 
     def test_cooling_root_is_redirected_to_an_available_root(self):
         healthy = "http://b.example/"
         crawler = self.make_cooldown_crawler(root_urls=["https://a.example/", healthy])
-        crawler._origin_cooldowns[("https", "a.example", None)] = time.monotonic() + 300
+        crawler._origin_cooldowns[("https", "a.example", 443)] = time.monotonic() + 300
         page = make_response(b"<html>no links</html>")
         with (
             mock.patch.object(crawler, "_request", return_value=page) as mock_request,
@@ -917,7 +917,7 @@ class TestRetryAfterCooldowns:
 
     def test_crawl_waits_without_requests_while_every_root_is_cooling(self):
         crawler = self.make_cooldown_crawler(root_urls=["https://a.example/"])
-        crawler._origin_cooldowns[("https", "a.example", None)] = time.monotonic() + 300
+        crawler._origin_cooldowns[("https", "a.example", 443)] = time.monotonic() + 300
         with (
             mock.patch.object(crawler, "_request") as mock_request,
             mock.patch.object(crawler, "_is_timeout_reached", side_effect=[False, True]),
@@ -929,7 +929,7 @@ class TestRetryAfterCooldowns:
 
     def test_expired_cooldowns_are_dropped(self):
         crawler = self.make_cooldown_crawler()
-        crawler._origin_cooldowns[("http", "a.example", None)] = time.monotonic() - 1
+        crawler._origin_cooldowns[("http", "a.example", 80)] = time.monotonic() - 1
         assert not crawler._is_origin_cooling_down("http://a.example/")
         assert crawler._origin_cooldowns == {}
 
@@ -944,10 +944,10 @@ class TestRetryAfterCooldowns:
     def test_cooldown_map_is_bounded_and_purged(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(noisy, "_COOLDOWN_MAX_ENTRIES", 2)
         crawler = self.make_cooldown_crawler()
-        crawler._origin_cooldowns[("http", "old.example", None)] = time.monotonic() - 1  # expired
+        crawler._origin_cooldowns[("http", "old.example", 80)] = time.monotonic() - 1  # expired
         for host in ("a.example", "b.example", "c.example"):
             crawler._record_rate_limit_cooldown(f"http://{host}/", 60)
-        assert ("http", "old.example", None) not in crawler._origin_cooldowns
+        assert ("http", "old.example", 80) not in crawler._origin_cooldowns
         assert len(crawler._origin_cooldowns) <= 2
 
     def test_rate_limited_root_is_not_refetched_within_the_cooldown(self, site: LocalSite):
@@ -958,3 +958,64 @@ class TestRetryAfterCooldowns:
         run_crawl(crawler)
         root_fetches = [path for path in site.requested_paths if path == "/"]
         assert len(root_fetches) == 1
+
+    def test_default_ports_share_one_origin(self):
+        crawler = self.make_cooldown_crawler()
+        assert crawler._origin_key("http://a.example/") == crawler._origin_key("http://a.example:80/x")
+        assert crawler._origin_key("https://a.example/") == crawler._origin_key("https://a.example:443/x")
+        assert crawler._origin_key("http://a.example/") != crawler._origin_key("http://a.example:8080/")
+        assert crawler._origin_key("http://a.example/") != crawler._origin_key("https://a.example/")
+        crawler._record_rate_limit_cooldown("http://a.example:80/x", 300)
+        assert crawler._is_origin_cooling_down("http://a.example/other")
+
+    def test_a_second_429_never_shortens_an_existing_cooldown(self):
+        crawler = self.make_cooldown_crawler()
+        crawler._record_rate_limit_cooldown("https://a.example/x", 3000)
+        first_deadline = crawler._origin_cooldowns[("https", "a.example", 443)]
+        crawler._record_rate_limit_cooldown("https://a.example/y", 1)
+        assert crawler._origin_cooldowns[("https", "a.example", 443)] == first_deadline
+
+    def test_a_longer_retry_after_extends_the_cooldown(self):
+        crawler = self.make_cooldown_crawler()
+        crawler._record_rate_limit_cooldown("https://a.example/x", 1)
+        first_deadline = crawler._origin_cooldowns[("https", "a.example", 443)]
+        crawler._record_rate_limit_cooldown("https://a.example/y", 3000)
+        assert crawler._origin_cooldowns[("https", "a.example", 443)] > first_deadline
+
+    def test_rerecording_an_origin_at_capacity_does_not_evict_another(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(noisy, "_COOLDOWN_MAX_ENTRIES", 2)
+        crawler = self.make_cooldown_crawler()
+        crawler._record_rate_limit_cooldown("http://a.example/", 60)
+        crawler._record_rate_limit_cooldown("http://b.example/", 60)
+        crawler._record_rate_limit_cooldown("http://b.example/", 120)  # an update, not an insertion
+        assert set(crawler._origin_cooldowns) == {("http", "a.example", 80), ("http", "b.example", 80)}
+
+    def test_requests_to_a_cooling_origin_are_refused_before_any_network_activity(self):
+        crawler = self.make_cooldown_crawler()
+        crawler._origin_cooldowns[("http", "a.example", 80)] = time.monotonic() + 300
+        crawler._session.get = mock.Mock()
+        with pytest.raises(noisy.BlockedRequestError, match="left alone"):
+            crawler._request("http://a.example/page")
+        crawler._session.get.assert_not_called()
+        crawler._robots_allows.assert_not_called()  # robots.txt is not fetched either
+
+    def test_redirects_into_a_cooling_origin_are_refused(self):
+        crawler = self.make_cooldown_crawler()
+        crawler._origin_cooldowns[("http", "cooling.example", 80)] = time.monotonic() + 300
+        crawler._session.get = mock.Mock(return_value=make_redirect("http://cooling.example/"))
+        with pytest.raises(noisy.BlockedRequestError, match="left alone"):
+            crawler._request("http://healthy.example/page")
+        crawler._session.get.assert_called_once()  # the first hop only, never the cooling target
+
+    def test_cooling_links_are_skipped_without_blacklisting(self):
+        crawler = self.make_cooldown_crawler(max_depth=5)
+        crawler._origin_cooldowns[("http", "cooling.example", 80)] = time.monotonic() + 300
+        crawler._links = ["http://cooling.example/a"]
+        with (
+            mock.patch.object(crawler, "_request", side_effect=AssertionError("must not be fetched")),
+            mock.patch("noisy.time.sleep") as mock_sleep,
+        ):
+            crawler._browse_from_links()
+        assert crawler._links == []
+        assert "http://cooling.example/a" not in crawler._config["blacklisted_urls"]
+        assert mock_sleep.call_args_list[0].args[0] >= noisy.MIN_FAILURE_PAUSE  # the skip is paced

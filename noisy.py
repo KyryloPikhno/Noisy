@@ -42,6 +42,9 @@ RATE_LIMIT_BACKOFF_CAP = 10.0  # seconds
 RATE_LIMIT_COOLDOWN_CAP = 3600.0  # seconds
 # Upper bound on the number of cooling-down origins tracked in memory.
 _COOLDOWN_MAX_ENTRIES = 256
+# Default ports per scheme, so an origin is the same whether the URL spells
+# its default port out or leaves it implicit.
+_DEFAULT_SCHEME_PORTS = {"http": 80, "https": 443}
 # Shortest pause after a failed or dead-end root URL, so zero sleep settings
 # cannot turn a failing root into a tight retry loop.
 MIN_FAILURE_PAUSE = 1.0  # seconds
@@ -370,6 +373,13 @@ class Crawler:
         """
         redirects_followed = 0
         while True:
+            if self._is_origin_cooling_down(url):
+                # one check for every fetch path — root URLs, discovered
+                # links and each redirect hop — before any network activity,
+                # robots.txt lookups included
+                raise BlockedRequestError(
+                    f"request to {_redact_url(url)} refused: its origin asked to be left alone (Retry-After)"
+                )
             self._ensure_url_allowed(url, check_robots=check_robots)
             random_user_agent = random.choice(self._config["user_agents"])
             headers = {"user-agent": random_user_agent}
@@ -571,7 +581,8 @@ class Crawler:
     @staticmethod
     def _origin_key(url: str) -> tuple[str, str, int | None] | None:
         """Returns the (scheme, host, port) origin of a URL, or None when the
-        URL has no usable origin."""
+        URL has no usable origin. Implicit and explicit default ports yield
+        the same key, so http://host/ and http://host:80/ share one origin."""
         try:
             parsed = urlparse(url)
             host = parsed.hostname
@@ -580,20 +591,24 @@ class Crawler:
             return None
         if not parsed.scheme or not host:
             return None
+        if port is None:
+            port = _DEFAULT_SCHEME_PORTS.get(parsed.scheme)
         return (parsed.scheme, host.lower(), port)
 
     def _record_rate_limit_cooldown(self, url: str, requested_delay: float) -> None:
         """Remembers until when a 429'd origin asked to be left alone, bounded
         by RATE_LIMIT_COOLDOWN_CAP; the map is purged of expired entries and
-        bounded in size."""
+        bounded in size. A new 429 can only extend an existing cooldown,
+        never shorten it."""
         key = self._origin_key(url)
         if key is None or requested_delay <= 0:
             return
         now = time.monotonic()
         self._origin_cooldowns = {k: deadline for k, deadline in self._origin_cooldowns.items() if deadline > now}
-        if len(self._origin_cooldowns) >= _COOLDOWN_MAX_ENTRIES:
+        if key not in self._origin_cooldowns and len(self._origin_cooldowns) >= _COOLDOWN_MAX_ENTRIES:
             self._origin_cooldowns.pop(next(iter(self._origin_cooldowns)))
-        self._origin_cooldowns[key] = now + min(requested_delay, RATE_LIMIT_COOLDOWN_CAP)
+        deadline = now + min(requested_delay, RATE_LIMIT_COOLDOWN_CAP)
+        self._origin_cooldowns[key] = max(self._origin_cooldowns.get(key, deadline), deadline)
 
     def _is_origin_cooling_down(self, url: str) -> bool:
         """Tells whether the URL's origin is still inside a Retry-After
@@ -762,6 +777,12 @@ class Crawler:
                 raise self.CrawlerTimedOut
 
             random_link = random.choice(self._links)
+            if self._is_origin_cooling_down(random_link):
+                # a cooling origin is skipped, not blacklisted: the cooldown
+                # is temporary while the blacklist is permanent
+                self._links.remove(random_link)
+                self._sleep_between_requests(minimum=MIN_FAILURE_PAUSE)
+                continue
             try:
                 logging.info("Visiting %s", _redact_url(random_link))
                 response = self._request(random_link)

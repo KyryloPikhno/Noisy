@@ -84,8 +84,10 @@ pauses at least one second before the next attempt, so bursts of rapid-fire
 requests cannot happen even when a page is full of broken links. HTTP 429
 `Retry-After` is honored for root URLs and discovered links alike: the
 in-place pause is bounded (10 seconds), a rate-limited link is blacklisted,
-and a rate-limited origin's root URLs are left alone for the full
-`Retry-After` duration (capped at 1 hour) without affecting other origins.
+and a rate-limited origin is left alone — root URLs, discovered links and
+redirects alike — for the full `Retry-After` duration (capped at 1 hour,
+and only ever extended by further 429s, never shortened) without affecting
+other origins.
 Furthermore,
 redirect chains are capped at 5 hops, robots.txt is fetched at most once per
 host per 24 hours, response bodies are truncated at 5 MiB of decoded
