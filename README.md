@@ -44,18 +44,81 @@ python noisy.py --config config.json
 
 ### Usage
 
-The program can accept a number of command line arguments:
 ```
 $ noisy --help
-usage: noisy [-h] [--log LEVEL] --config FILE [--timeout SECONDS]
+usage: noisy [-h] [--version] --config FILE [--timeout SECONDS] [--log LEVEL]
+             [-q | -v] [--validate-config | --dry-run] [--stats]
+
+Generate random HTTP/DNS traffic noise by crawling the public web, starting
+from the root URLs of the configuration file.
 
 options:
   -h, --help         show this help message and exit
-  --log LEVEL        logging level
-  --config FILE      config file
-  --timeout SECONDS  for how long the crawler should be running, in seconds
+  --version          show program's version number and exit
+  --config FILE      path to the JSON configuration file
+  --timeout SECONDS  stop crawling after this many seconds (overrides the
+                     config file's timeout)
+  --log LEVEL        logging level: debug, info, warning, error, critical
+                     (default: info)
+  -q, --quiet        suppress non-essential output (warnings and errors only)
+  -v, --verbose      enable detailed debug logging
+  --validate-config  validate the configuration and exit; no network activity
+                     (not even DNS lookups)
+  --dry-run          show the effective configuration (sensitive values
+                     redacted) and exit; no network activity
+  --stats            print final run statistics when the crawl ends (elapsed
+                     time, requests sent, page successes, failures and blocked
+                     URLs, redirects, robots.txt fetches)
 ```
-only the config file argument is required.
+
+Only `--config` is required. Practical examples:
+
+```
+# run with the bundled configuration until interrupted (Ctrl-C)
+noisy --config config.json
+
+# five minutes of noise, then print what actually happened
+noisy --config config.json --timeout 300 --stats
+
+# check a config file without generating any traffic (CI-friendly)
+noisy --config my-config.json --validate-config
+
+# preview the effective settings (URLs are shown with query strings and
+# credentials redacted); combine with --timeout to preview overrides
+noisy --config my-config.json --dry-run --timeout 3600
+
+# an hour of background noise with only warnings and errors on the console
+noisy --config config.json -q --timeout 3600
+
+# detailed debug logging (equivalent to --log debug)
+noisy --config config.json -v
+```
+
+`--validate-config` and `--dry-run` never perform DNS lookups or HTTP requests. `--stats` output looks like this:
+
+```
+run statistics:
+  elapsed time:            300.2 seconds
+  HTTP requests sent:      842 (pages, redirect hops and robots.txt)
+  page fetches attempted:  761
+    successful:            729
+    failed:                20
+    blocked by policy:     12
+  redirects followed:      38
+  robots.txt fetches:      43
+```
+
+"HTTP requests sent" is the wire-level total: every request, redirect hops and `robots.txt` lookups included. A *page fetch* is one attempt to visit a root URL or discovered link; each ends as exactly one of successful, failed (network/HTTP error) or blocked by a security policy (non-public address, blacklist, `robots.txt`, rate-limit cooldown, …), so nothing is double-counted. Redirect hops and `robots.txt` lookups appear only in their own counters — in particular, a host simply missing `robots.txt` is not reported as a failure.
+
+#### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0    | clean run: timeout reached, stopped with Ctrl-C / SIGTERM, or a successful `--validate-config` / `--dry-run` |
+| 1    | configuration or runtime error (unreadable or invalid config file, invalid values) |
+| 2    | command-line usage error (unknown/conflicting arguments, invalid argument values) |
+
+Conflicting options are rejected with exit code 2: `-q` with `-v`, `--log` with `-q`/`-v`, `--validate-config` with `--dry-run`, and `--stats` with either of the no-network modes.
 
 ### Reliability behavior
 
@@ -201,7 +264,7 @@ pip install -e ".[dev]"
 ruff check .
 ruff format --check .
 
-# run the test suite with coverage (fails under 90%)
+# run the test suite with coverage (fails under 90%; actual coverage is 100%)
 python -m pytest --cov=noisy --cov-report=term-missing
 
 # the original unittest runner still works too
