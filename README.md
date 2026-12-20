@@ -2,7 +2,7 @@
 # Noisy
 [![CI](https://github.com/KyryloPikhno/noisy/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/KyryloPikhno/noisy/actions/workflows/ci.yml)
 
-A simple python script that generates random HTTP/DNS traffic noise in the background while you go about your regular web browsing, to make your web traffic data less valuable for selling and for extra obscurity.
+A simple Python tool that generates random HTTP/DNS traffic noise in the background while you go about your regular web browsing, to make your web traffic data less valuable for selling and for extra obscurity.
 
 Requires Python 3.11 or later.
 
@@ -35,12 +35,15 @@ pip install .
 noisy --config config.json
 ```
 
-**Or** just install the dependencies (`requests` and `urllib3`) and run the script directly:
+**Or** just install the dependencies (`requests` and `urllib3`) and run it straight from the checkout:
 
 ```
 pip install -r requirements.txt
-python noisy.py --config config.json
+python noisy.py --config config.json     # historical invocation, still supported
+python -m noisy --config config.json     # equivalent
 ```
+
+(`noisy.py` in the repository root is a thin launcher kept for backward compatibility — the implementation lives in the `noisy/` package.)
 
 ### Usage
 
@@ -252,6 +255,28 @@ Add `--platform linux/arm/v7` (Pi 2/Zero 2) or `linux/arm/v6` (Pi 1/Zero) as nee
 - **Config errors at startup** — invalid configurations fail fast with an actionable message and exit code 1; check `docker logs`. Remember that root URLs pointing at localhost/private addresses are rejected by design (see [SECURITY.md](SECURITY.md)).
 - **Read-only filesystem errors** — the app itself writes nothing; if you add tooling that needs scratch space, add `--tmpfs /tmp`.
 - **Old Raspberry Pi (ARMv6/v7)** — builds use the same `Dockerfile` via `--platform`; 32-bit builds are not exercised in CI, so report issues if you hit any.
+
+## Architecture
+
+Noisy is a small Python package with one-way dependencies (no module imports a module listed below it):
+
+```
+noisy/
+├── __init__.py      public API re-exports: Crawler, CrawlStats, BlockedRequestError, main, EXIT_*
+├── __main__.py      `python -m noisy`
+├── cli.py           argument parsing, logging setup, --version/--validate-config/--dry-run/--stats, main()
+├── crawler.py       the Crawler: guarded request path, redirects, rate-limit cooldowns, link extraction, crawl loop
+├── robots.py        robots.txt verdicts: bounded, TTL-expiring per-origin cache fed by the crawler's request path
+├── http_client.py   hardened requests session and connection classes that refuse non-public peers
+├── config.py        configuration validation and normalization (the config itself stays a plain JSON dict)
+├── security.py      stateless policy primitives: public-address checks, URL structure checks, log redaction
+├── stats.py         CrawlStats counters and their --stats rendering
+├── exceptions.py    BlockedRequestError, CrawlerTimedOut
+└── constants.py     tunable limits, defaults and CLI exit codes
+noisy.py             backward-compatible launcher for `python noisy.py` (not part of the installed package)
+```
+
+Layering, top to bottom: `cli` drives `crawler`; `crawler` composes `robots`, `http_client` and `config`; those rest on `security`; and `stats`, `exceptions` and `constants` are leaf modules. The security controls live in two places by design: `security`/`http_client` enforce the transport-level policy (every connection's peer must be a public address, even after redirects or DNS changes), while `crawler` enforces the per-URL policy (scheme, credentials, blacklist, allowlist, robots.txt, cooldowns) before any connection is attempted.
 
 ## Development
 

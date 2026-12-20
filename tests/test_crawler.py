@@ -59,7 +59,7 @@ class TestBrowseFromLinks:
         body = b'<a href="https://a.example/1">1</a><a href="https://a.example/2">2</a>'
         with (
             mock.patch.object(crawler, "_request", return_value=make_response(body)) as mock_request,
-            mock.patch("noisy.time.sleep") as mock_sleep,
+            mock.patch("noisy.crawler.time.sleep") as mock_sleep,
             mock.patch.object(crawler, "_extract_urls", wraps=crawler._extract_urls) as extract_spy,
         ):
             crawler._browse_from_links()
@@ -78,7 +78,7 @@ class TestBrowseFromLinks:
         body = b'<a href="https://a.example/other">x</a>'
         with (
             mock.patch.object(crawler, "_request", return_value=make_response(body)),
-            mock.patch("noisy.time.sleep"),
+            mock.patch("noisy.crawler.time.sleep"),
         ):
             crawler._browse_from_links()
         assert crawler._links == []
@@ -124,7 +124,7 @@ class TestCrawlErrorHandling:
         with (
             mock.patch.object(crawler, "_request", side_effect=fake_request),
             mock.patch.object(crawler, "_is_timeout_reached", side_effect=timeout_checks),
-            mock.patch("noisy.time.sleep"),
+            mock.patch("noisy.crawler.time.sleep"),
         ):
             crawler.crawl()
         return crawler

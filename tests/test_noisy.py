@@ -1,4 +1,4 @@
-"""Unit tests for noisy.py. All HTTP interaction is mocked."""
+"""Unit tests for the noisy package (unittest style). All HTTP interaction is mocked."""
 
 import itertools
 import json
@@ -192,9 +192,9 @@ class TimeoutTests(unittest.TestCase):
         crawler = noisy.Crawler()
         crawler.set_config(make_config(timeout=10))
         crawler._start_time = 1000.0
-        with mock.patch("noisy.time.monotonic", return_value=1005.0):
+        with mock.patch("noisy.crawler.time.monotonic", return_value=1005.0):
             self.assertFalse(crawler._is_timeout_reached())
-        with mock.patch("noisy.time.monotonic", return_value=1010.0):
+        with mock.patch("noisy.crawler.time.monotonic", return_value=1010.0):
             self.assertTrue(crawler._is_timeout_reached())
 
 
@@ -252,7 +252,7 @@ class CrawlTests(unittest.TestCase):
         body = b'<a href="https://a.example/1">1</a><a href="https://a.example/2">2</a>'
         with (
             mock.patch.object(crawler, "_request", return_value=make_response(body)),
-            mock.patch("noisy.time.sleep"),
+            mock.patch("noisy.crawler.time.sleep"),
         ):
             crawler.crawl()  # returns instead of looping forever thanks to the timeout
 
@@ -263,7 +263,7 @@ class CrawlTests(unittest.TestCase):
         crawler._links = ["https://dead.example/page"]
         with (
             mock.patch.object(crawler, "_request", side_effect=requests.exceptions.ConnectionError),
-            mock.patch("noisy.time.sleep"),  # failures are paced
+            mock.patch("noisy.crawler.time.sleep"),  # failures are paced
         ):
             crawler._browse_from_links()
         self.assertEqual(crawler._links, [])
@@ -287,7 +287,7 @@ class CrawlTests(unittest.TestCase):
 
         with (
             mock.patch.object(crawler, "_request", side_effect=request),
-            mock.patch("noisy.time.sleep"),
+            mock.patch("noisy.crawler.time.sleep"),
             # let crawl() loop twice, then report the timeout as reached
             mock.patch.object(
                 crawler, "_is_timeout_reached", side_effect=itertools.chain([False, False], itertools.repeat(True))

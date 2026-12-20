@@ -18,7 +18,8 @@ RUN python -m venv /opt/venv \
 
 # Then install the application itself from its packaging configuration.
 # `pip check` guards against requirements.txt drifting from pyproject.toml.
-COPY pyproject.toml README.md LICENSE noisy.py ./
+COPY pyproject.toml README.md LICENSE ./
+COPY noisy ./noisy
 RUN /opt/venv/bin/pip install --no-cache-dir --no-deps . \
     && /opt/venv/bin/pip check
 

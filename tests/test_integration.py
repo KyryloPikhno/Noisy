@@ -9,6 +9,7 @@ test instead of hanging it.
 from __future__ import annotations
 
 import gzip
+import random
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -189,14 +190,14 @@ class TestCrawlAgainstLocalServer:
         # make the root choice deterministic: the dead root is tried first,
         # the live one on every later pass; link selection stays untouched
         picks = iter([dead])
-        original_choice = noisy.random.choice
+        original_choice = random.choice
 
         def choose(seq: list[str]) -> str:
             if seq is crawler._config["root_urls"]:
                 return next(picks, live)
             return original_choice(seq)
 
-        with mock.patch("noisy.random.choice", side_effect=choose):
+        with mock.patch("noisy.crawler.random.choice", side_effect=choose):
             run_crawl(crawler)
 
         assert "/" in site.requested_paths
@@ -246,7 +247,7 @@ class TestReliabilityRegressions:
     def test_oversized_pages_are_truncated_not_fatal(self, site: LocalSite, monkeypatch: pytest.MonkeyPatch):
         # the links sit past the cap, so the crawler sees a link-less page,
         # blacklists it and keeps running instead of exhausting memory
-        monkeypatch.setattr(noisy, "MAX_RESPONSE_SIZE", 4096)
+        monkeypatch.setattr(noisy.crawler, "MAX_RESPONSE_SIZE", 4096)
         huge = f"<html>{'x' * 8192}<a href='/hub1'>1</a><a href='/hub2'>2</a></html>"
         site.add_root_targeting("/huge?a", "/huge?b")
         site.add_page("/huge?a", huge)
@@ -261,7 +262,7 @@ class TestReliabilityRegressions:
     def test_size_limit_applies_to_decompressed_gzip_content(self, site: LocalSite, monkeypatch: pytest.MonkeyPatch):
         # regression test: the cap must count decoded bytes, so a small
         # compressed body cannot expand far past MAX_RESPONSE_SIZE in memory
-        monkeypatch.setattr(noisy, "MAX_RESPONSE_SIZE", 4096)
+        monkeypatch.setattr(noisy.crawler, "MAX_RESPONSE_SIZE", 4096)
         huge = f"<html>{'x' * 65536}<a href='/hub1'>1</a><a href='/hub2'>2</a></html>".encode()
         compressed = gzip.compress(huge)  # a few hundred bytes on the wire
         site.add_root_targeting("/gz?a", "/gz?b")
