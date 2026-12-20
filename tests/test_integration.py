@@ -104,7 +104,9 @@ def make_crawler(site: LocalSite, **overrides: Any) -> noisy.Crawler:
         "user_agents": ["noisy-integration-test"],
     }
     config.update(overrides)
-    crawler = noisy.Crawler()
+    # the test-only escape hatch: the local test server lives on loopback,
+    # which the production public-destination policy would (rightly) block
+    crawler = noisy.Crawler(allow_non_public_destinations=True)
     crawler.set_config(config)
     return crawler
 

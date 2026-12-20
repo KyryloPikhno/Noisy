@@ -177,9 +177,10 @@ class TestUrlValidation:
     @pytest.mark.parametrize(
         "url",
         [
+            # structurally valid; the non-public address policy is enforced
+            # separately (see test_security.py)
             "http://192.168.1.1/admin",
             "https://example.com:8443/path",
-            "ftp://files.example.com/pub",
         ],
     )
     def test_accepts_valid_urls(self, url: str):
@@ -191,6 +192,8 @@ class TestUrlValidation:
             "example.com/no-scheme",
             "data:text/plain;base64,AAAA",
             "tel:+15551234567",
+            # security hardening: only http/https may generate traffic
+            "ftp://files.example.com/pub",
             "",
         ],
     )

@@ -26,7 +26,9 @@ def config_file(tmp_path: Path) -> Path:
         "min_sleep": 0,
         "max_sleep": 1,
         "timeout": False,
-        "root_urls": ["http://127.0.0.1:1/"],
+        # crawl() is stubbed in these tests, so the URL is never fetched; it
+        # must simply pass config validation (loopback roots are rejected)
+        "root_urls": ["http://example.com/"],
         "blacklisted_urls": [],
         "user_agents": ["test-agent"],
     }
@@ -61,7 +63,7 @@ class TestMain:
     def test_loads_config_and_starts_crawl(self, config_file: Path):
         crawlers = run_main(["--config", str(config_file)])
         assert len(crawlers) == 1
-        assert crawlers[0]._config["root_urls"] == ["http://127.0.0.1:1/"]
+        assert crawlers[0]._config["root_urls"] == ["http://example.com/"]
         # without --timeout the config value is left untouched
         assert crawlers[0]._config["timeout"] is False
 
@@ -117,6 +119,23 @@ class TestConfigErrors:
             noisy.main()
         assert exc_info.value.code == 1
         assert any("root_urls" in message for message in caplog.messages)
+
+    def test_config_errors_raised_during_crawl_exit_with_code_one(
+        self, config_file: Path, caplog: pytest.LogCaptureFixture
+    ):
+        def failing_crawl(self: noisy.Crawler) -> None:
+            raise ValueError("configuration error: broken at crawl time")
+
+        with (
+            mock.patch.object(sys, "argv", ["noisy", "--config", str(config_file)]),
+            mock.patch.object(noisy.Crawler, "crawl", failing_crawl),
+            mock.patch.object(noisy.logging, "basicConfig"),
+            caplog.at_level(logging.ERROR),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            noisy.main()
+        assert exc_info.value.code == 1
+        assert any("broken at crawl time" in message for message in caplog.messages)
 
 
 class TestGracefulShutdown:
