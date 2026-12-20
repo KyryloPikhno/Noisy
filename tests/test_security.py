@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import socket
+import time
 from typing import Any
 from unittest import mock
 from urllib.parse import urlparse
@@ -270,18 +271,20 @@ class TestConnectTimeGuard:
         assert site.requests == []  # nothing reached the server
 
     def test_dns_rebinding_is_caught_at_connect_time(self, site: LocalSite):
-        # simulate a rebinding attack: the request-level DNS pre-flight is
-        # bypassed (as if the first DNS answer had been public) and the
-        # hostname is unsuspicious, yet the resolver's second answer lands
-        # the connection on loopback, which the socket-level check refuses
+        # simulate a true rebinding attack: the request-level pre-flight is
+        # bypassed (as if that DNS answer had been public), the connection's
+        # own pre-connect DNS check also sees a public answer, yet the
+        # resolver's answer flips to loopback for the connection itself,
+        # which the post-connect socket check refuses
         port = urlparse(site.base_url).port
         site.add_page("/", "<html>internal</html>")
         crawler = make_crawler()
         crawler._robots_allows = mock.Mock(return_value=True)
-        rebound = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+        public_answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        rebound_answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
         with (
             mock.patch.object(crawler, "_ensure_public_destination"),  # "DNS said public"
-            mock.patch("socket.getaddrinfo", return_value=rebound),  # the resolver now says loopback
+            mock.patch("socket.getaddrinfo", side_effect=[public_answer, rebound_answer]),
             pytest.raises(requests.exceptions.ConnectionError),
         ):
             crawler._request(f"http://rebound.example:{port}/")
@@ -303,13 +306,26 @@ class TestConnectTimeGuard:
         ):
             connection._new_conn()
 
+    def test_hostnames_resolving_to_private_addresses_are_refused_before_any_tcp_packet(self):
+        # the connection-level DNS check rejects a prohibited destination
+        # before the TCP connection is even attempted
+        connection = noisy._PublicOnlyHTTPConnection(host="internal.example", port=80)
+        with (
+            mock.patch("noisy.socket.getaddrinfo", return_value=addrinfo("10.0.0.5")),
+            mock.patch.object(noisy.HTTPConnection, "_new_conn", side_effect=AssertionError("TCP was attempted")),
+            pytest.raises(noisy.BlockedRequestError, match="non-public"),
+        ):
+            connection._new_conn()
+
     def test_https_post_connect_check_still_runs_for_hostname_targets(self):
-        # a hostname passes the pre-connect check, so the socket that comes
-        # back from the actual connection must still have its peer validated
+        # a hostname whose DNS answers look public passes the pre-connect
+        # checks, so the socket that comes back from the actual connection
+        # must still have its peer validated
         connection = noisy._PublicOnlyHTTPSConnection(host="rebound.example", port=443)
         fake_sock = mock.Mock()
         fake_sock.getpeername.return_value = ("127.0.0.1", 443)
         with (
+            mock.patch("noisy.socket.getaddrinfo", return_value=addrinfo("93.184.216.34")),
             mock.patch.object(noisy.HTTPConnection, "_new_conn", return_value=fake_sock),
             pytest.raises(noisy.BlockedRequestError, match="non-public"),
         ):
@@ -317,9 +333,13 @@ class TestConnectTimeGuard:
         fake_sock.close.assert_called_once()
 
     def test_public_and_hostname_targets_pass_the_preconnect_check(self):
-        noisy._refuse_non_public_target_before_connect("93.184.216.34")  # must not raise
-        noisy._refuse_non_public_target_before_connect("example.com")  # hostnames are checked elsewhere
-        noisy._refuse_non_public_target_before_connect("[2606:4700::1111]")  # brackets are handled
+        noisy._refuse_non_public_target_before_connect("93.184.216.34", 80)  # must not raise
+        noisy._refuse_non_public_target_before_connect("[2606:4700::1111]", 443)  # brackets are handled
+        with mock.patch("noisy.socket.getaddrinfo", return_value=addrinfo("93.184.216.34")):
+            noisy._refuse_non_public_target_before_connect("example.com", 80)  # public DNS answers pass
+        with mock.patch("noisy.socket.getaddrinfo", side_effect=socket.gaierror("NXDOMAIN")):
+            # resolution failures defer to the transport's own error handling
+            noisy._refuse_non_public_target_before_connect("nxdomain.example", 80)
 
     def test_https_connections_are_guarded_before_the_tls_handshake(self, site: LocalSite):
         # _new_conn creates the raw TCP socket, before any TLS handshake, so
@@ -809,3 +829,132 @@ class TestReservedLoopbackNames:
     def test_escape_hatch_admits_localhost_names(self):
         crawler = make_crawler(allow_non_public=True)
         assert crawler._should_accept_url("http://localhost:8080/")
+
+
+class TestTransportLogRedaction:
+    def test_urllib3_debug_logs_do_not_leak_query_strings(self, site: LocalSite, caplog: pytest.LogCaptureFixture):
+        # regression test against a real local server: urllib3 logs the full
+        # request line ("GET /page?token=... HTTP/1.1") at DEBUG level, which
+        # must come out redacted
+        secret_path = "/page?token=supersecret-value"
+        site.add_page(secret_path, "<html>ok</html>")
+        crawler = make_integration_crawler(site)
+        with caplog.at_level(logging.DEBUG):
+            response = crawler._request(site.base_url + secret_path)
+        assert response.status_code == 200
+        transport_records = [record for record in caplog.records if record.name.startswith("urllib3")]
+        assert transport_records, "urllib3 logged nothing; the test lost its subject"
+        assert "supersecret-value" not in caplog.text
+        assert any("?<redacted>" in record.getMessage() for record in transport_records)
+
+    def test_filter_rewrites_only_matching_records(self):
+        log_filter = noisy._RedactQueryLogFilter()
+        leaky = logging.LogRecord(
+            "urllib3.connectionpool",
+            logging.DEBUG,
+            __file__,
+            1,
+            '%s://%s "GET %s HTTP/1.1" %s',
+            ("http", "a.example:80", "/x?secret=1", 200),
+            None,
+        )
+        assert log_filter.filter(leaky) is True
+        assert "secret" not in leaky.getMessage()
+        assert "?<redacted>" in leaky.getMessage()
+
+        clean = logging.LogRecord("urllib3", logging.DEBUG, __file__, 1, "connection reset", None, None)
+        assert log_filter.filter(clean) is True
+        assert clean.getMessage() == "connection reset"
+
+    def test_filter_never_breaks_logging_on_malformed_records(self):
+        malformed = logging.LogRecord("urllib3", logging.DEBUG, __file__, 1, "%d", ("not-a-number",), None)
+        assert noisy._RedactQueryLogFilter().filter(malformed) is True
+
+    def test_installation_is_idempotent(self):
+        noisy._install_transport_log_redaction()
+        noisy._install_transport_log_redaction()
+        for name in noisy._TRANSPORT_LOGGER_NAMES:
+            filters = logging.getLogger(name).filters
+            assert sum(isinstance(f, noisy._RedactQueryLogFilter) for f in filters) == 1
+
+
+class TestRetryAfterCooldowns:
+    def make_cooldown_crawler(self, **overrides: Any) -> noisy.Crawler:
+        crawler = make_crawler(allow_non_public=True, **overrides)
+        crawler._robots_allows = mock.Mock(return_value=True)
+        return crawler
+
+    def test_429_records_the_full_retry_after_as_an_origin_cooldown(self):
+        crawler = make_crawler(allow_non_public=True)
+        response = make_response(status_code=429, headers={"Retry-After": "3600"}, url="https://a.example/x")
+        with mock.patch("noisy.time.sleep") as mock_sleep:
+            crawler._backoff_on_rate_limit(response)
+        mock_sleep.assert_called_once_with(noisy.RATE_LIMIT_BACKOFF_CAP)  # the in-line pause stays bounded
+        deadline = crawler._origin_cooldowns[("https", "a.example", None)]
+        assert deadline - time.monotonic() > 3000  # but the full duration is remembered
+
+    def test_cooldowns_are_capped_against_hostile_headers(self):
+        crawler = make_crawler(allow_non_public=True)
+        response = make_response(status_code=429, headers={"Retry-After": "999999"}, url="https://a.example/x")
+        with mock.patch("noisy.time.sleep"):
+            crawler._backoff_on_rate_limit(response)
+        deadline = crawler._origin_cooldowns[("https", "a.example", None)]
+        assert deadline - time.monotonic() <= noisy.RATE_LIMIT_COOLDOWN_CAP + 1
+
+    def test_cooling_root_is_redirected_to_an_available_root(self):
+        healthy = "http://b.example/"
+        crawler = self.make_cooldown_crawler(root_urls=["https://a.example/", healthy])
+        crawler._origin_cooldowns[("https", "a.example", None)] = time.monotonic() + 300
+        page = make_response(b"<html>no links</html>")
+        with (
+            mock.patch.object(crawler, "_request", return_value=page) as mock_request,
+            mock.patch.object(crawler, "_is_timeout_reached", side_effect=[False, True]),
+            mock.patch("noisy.random.choice", side_effect=lambda seq: seq[0]),
+            mock.patch("noisy.time.sleep"),
+        ):
+            crawler.crawl()
+        mock_request.assert_called_once_with(healthy)  # the unrelated origin keeps being crawled
+
+    def test_crawl_waits_without_requests_while_every_root_is_cooling(self):
+        crawler = self.make_cooldown_crawler(root_urls=["https://a.example/"])
+        crawler._origin_cooldowns[("https", "a.example", None)] = time.monotonic() + 300
+        with (
+            mock.patch.object(crawler, "_request") as mock_request,
+            mock.patch.object(crawler, "_is_timeout_reached", side_effect=[False, True]),
+            mock.patch("noisy.time.sleep") as mock_sleep,
+        ):
+            crawler.crawl()
+        mock_request.assert_not_called()
+        assert mock_sleep.call_args_list[0].args[0] >= noisy.MIN_FAILURE_PAUSE
+
+    def test_expired_cooldowns_are_dropped(self):
+        crawler = self.make_cooldown_crawler()
+        crawler._origin_cooldowns[("http", "a.example", None)] = time.monotonic() - 1
+        assert not crawler._is_origin_cooling_down("http://a.example/")
+        assert crawler._origin_cooldowns == {}
+
+    def test_urls_without_a_usable_origin_never_cool_down(self):
+        crawler = self.make_cooldown_crawler()
+        assert crawler._origin_key("http://[broken") is None
+        assert crawler._origin_key("not a url") is None
+        assert not crawler._is_origin_cooling_down("not a url")
+        crawler._record_rate_limit_cooldown("", 60)  # must be a silent no-op
+        assert crawler._origin_cooldowns == {}
+
+    def test_cooldown_map_is_bounded_and_purged(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(noisy, "_COOLDOWN_MAX_ENTRIES", 2)
+        crawler = self.make_cooldown_crawler()
+        crawler._origin_cooldowns[("http", "old.example", None)] = time.monotonic() - 1  # expired
+        for host in ("a.example", "b.example", "c.example"):
+            crawler._record_rate_limit_cooldown(f"http://{host}/", 60)
+        assert ("http", "old.example", None) not in crawler._origin_cooldowns
+        assert len(crawler._origin_cooldowns) <= 2
+
+    def test_rate_limited_root_is_not_refetched_within_the_cooldown(self, site: LocalSite):
+        # real-server regression: a root answering 429 with a long Retry-After
+        # is fetched exactly once for the whole run
+        site.add_page("/", "<html>slow down</html>", status=429, headers={"Retry-After": "300"})
+        crawler = make_integration_crawler(site, timeout=1.5)
+        run_crawl(crawler)
+        root_fetches = [path for path in site.requested_paths if path == "/"]
+        assert len(root_fetches) == 1

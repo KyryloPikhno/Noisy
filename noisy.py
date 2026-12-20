@@ -32,8 +32,16 @@ from urllib3.exceptions import LocationParseError
 # Hard cap on how much of a response body is read, so a single huge page
 # cannot exhaust memory (upstream issue #13).
 MAX_RESPONSE_SIZE = 5 * 1024 * 1024  # 5 MiB
-# Longest pause honored for an HTTP 429 Retry-After header.
+# Longest single in-line pause for an HTTP 429 Retry-After header; the full
+# (longer) duration is honored through a per-origin cooldown instead.
 RATE_LIMIT_BACKOFF_CAP = 10.0  # seconds
+# Longest per-origin cooldown honored from a Retry-After header: root URLs of
+# a rate-limited origin are not contacted again until it passes, while other
+# origins stay unaffected. The cap keeps a hostile header from parking an
+# origin forever.
+RATE_LIMIT_COOLDOWN_CAP = 3600.0  # seconds
+# Upper bound on the number of cooling-down origins tracked in memory.
+_COOLDOWN_MAX_ENTRIES = 256
 # Shortest pause after a failed or dead-end root URL, so zero sleep settings
 # cannot turn a failing root into a tight retry loop.
 MIN_FAILURE_PAUSE = 1.0  # seconds
@@ -118,30 +126,42 @@ def _ensure_socket_is_public(sock: socket.socket) -> socket.socket:
     return sock
 
 
-def _refuse_non_public_target_before_connect(host: str) -> None:
+def _refuse_non_public_target_before_connect(host: str, port: int | None) -> None:
     """
-    Pre-connect check: a connection target that is an IP literal or a
-    reserved loopback name can be refused before any TCP packet is sent.
-    Hostnames still get their DNS answers checked by the request-level
-    pre-flight, and whatever address a connection actually reaches is
-    checked again right after connect().
+    Pre-connect checks, so a prohibited destination is refused before any
+    TCP packet is sent: IP literals and reserved loopback names are decided
+    directly, and hostnames have every DNS answer validated immediately
+    before the connection is attempted. A resolver whose answer changes
+    between this check and the connection itself is still caught by the
+    post-connect peer check, which closes the socket before any TLS
+    handshake or HTTP bytes.
     """
     bare = str(host).strip("[]")
     if _is_reserved_loopback_name(bare):
         raise BlockedRequestError(f"blocked connection to reserved loopback name {bare}")
-    if _is_ip_literal(bare) and not _is_public_address(bare):
-        raise BlockedRequestError(f"blocked connection to non-public address {bare}")
+    if _is_ip_literal(bare):
+        if not _is_public_address(bare):
+            raise BlockedRequestError(f"blocked connection to non-public address {bare}")
+        return
+    try:
+        address_infos = socket.getaddrinfo(bare, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return  # let the transport surface the DNS failure on its own attempt
+    for info in address_infos:
+        address = str(info[4][0])
+        if not _is_public_address(address):
+            raise BlockedRequestError(f"blocked: {bare} resolves to the non-public address {address}")
 
 
 class _PublicOnlyHTTPConnection(HTTPConnection):
     def _new_conn(self) -> socket.socket:
-        _refuse_non_public_target_before_connect(getattr(self, "_dns_host", self.host))
+        _refuse_non_public_target_before_connect(getattr(self, "_dns_host", self.host), self.port)
         return _ensure_socket_is_public(super()._new_conn())
 
 
 class _PublicOnlyHTTPSConnection(HTTPSConnection):
     def _new_conn(self) -> socket.socket:
-        _refuse_non_public_target_before_connect(getattr(self, "_dns_host", self.host))
+        _refuse_non_public_target_before_connect(getattr(self, "_dns_host", self.host), self.port)
         return _ensure_socket_is_public(super()._new_conn())
 
 
@@ -189,6 +209,7 @@ def _build_session(*, enforce_public_destinations: bool) -> requests.Session:
     not trusted: proxy variables, .netrc credentials and CA-bundle overrides
     are ignored, so the environment cannot silently reroute the traffic or
     attach credentials to it."""
+    _install_transport_log_redaction()
     session = requests.Session()
     session.verify = True  # requests' default, stated explicitly: never disable it
     session.trust_env = False  # ignore HTTP(S)_PROXY, .netrc and CA-bundle environment variables
@@ -251,6 +272,44 @@ def _redact_url(url: str) -> str:
     return f"{parsed.scheme}://{netloc}{parsed.path}{suffix}"
 
 
+class _RedactQueryLogFilter(logging.Filter):
+    """Redacts query strings in log records of the HTTP transport library,
+    whose DEBUG request lines would otherwise echo tokens or session
+    identifiers from visited URLs."""
+
+    _QUERY = re.compile(r"\?\S+")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:  # never break logging over a malformed record
+            return True
+        redacted = self._QUERY.sub("?<redacted>", message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = None
+        return True
+
+
+_TRANSPORT_LOGGER_NAMES = (
+    "urllib3",
+    "urllib3.connection",
+    "urllib3.connectionpool",
+    "urllib3.poolmanager",
+    "urllib3.util.retry",
+)
+
+
+def _install_transport_log_redaction() -> None:
+    """Attaches the query-redaction filter to the transport library's
+    loggers. Logger filters do not apply to child loggers, so each known
+    urllib3 logger gets its own; installing twice adds nothing."""
+    for name in _TRANSPORT_LOGGER_NAMES:
+        logger = logging.getLogger(name)
+        if not any(isinstance(existing, _RedactQueryLogFilter) for existing in logger.filters):
+            logger.addFilter(_RedactQueryLogFilter())
+
+
 _REQUIRED_CONFIG_KEYS = ("root_urls", "user_agents", "max_depth", "min_sleep", "max_sleep", "timeout")
 _KNOWN_CONFIG_KEYS = frozenset((*_REQUIRED_CONFIG_KEYS, "blacklisted_urls", "allowed_domains"))
 
@@ -270,6 +329,9 @@ class Crawler:
         self._start_time: float | None = None
         self._allow_non_public_destinations = allow_non_public_destinations
         self._robots_cache: dict[tuple[str, str, int | None], tuple[robotparser.RobotFileParser, float]] = {}
+        # per-origin monotonic deadlines before which a 429'd origin's root
+        # URLs are not contacted again (Retry-After honored in full)
+        self._origin_cooldowns: dict[tuple[str, str, int | None], float] = {}
         self._session = _build_session(enforce_public_destinations=not allow_non_public_destinations)
 
     class CrawlerTimedOut(Exception):
@@ -479,28 +541,73 @@ class Crawler:
 
     def _backoff_on_rate_limit(self, response: requests.Response) -> None:
         """
-        Honors an HTTP 429 by sleeping for the Retry-After duration, bounded
-        by RATE_LIMIT_BACKOFF_CAP and by the time left before the global
-        timeout, so a hostile header can never stall the crawler.
+        Honors an HTTP 429: sleeps for the Retry-After duration, bounded by
+        RATE_LIMIT_BACKOFF_CAP and by the time left before the global timeout
+        (so a hostile header can never stall the crawler), and records a
+        per-origin cooldown for the full requested duration, so root URLs of
+        the rate-limited origin are not contacted again before it passes.
         :param response: the 429 response
         """
         retry_after = response.headers.get("Retry-After", "")
         try:
-            delay = float(retry_after)
+            requested_delay = float(retry_after)
         except ValueError:
             try:
                 # Retry-After may also be an HTTP-date (RFC 9110)
                 retry_at = parsedate_to_datetime(retry_after)
-                delay = (retry_at - datetime.datetime.now(datetime.UTC)).total_seconds()
+                requested_delay = (retry_at - datetime.datetime.now(datetime.UTC)).total_seconds()
             except (ValueError, TypeError):
                 # missing or unparsable header
-                delay = 1.0
-        delay = max(0.0, min(delay, RATE_LIMIT_BACKOFF_CAP))
+                requested_delay = 1.0
+        requested_delay = max(0.0, requested_delay)
+        self._record_rate_limit_cooldown(response.url or "", requested_delay)
+        delay = min(requested_delay, RATE_LIMIT_BACKOFF_CAP)
         remaining = self._remaining_time()
         if remaining is not None:
             delay = min(delay, max(remaining, 0.0))
         logging.info("Rate limited (429) on %s, backing off for %.1fs", _redact_url(response.url or ""), delay)
         time.sleep(delay)
+
+    @staticmethod
+    def _origin_key(url: str) -> tuple[str, str, int | None] | None:
+        """Returns the (scheme, host, port) origin of a URL, or None when the
+        URL has no usable origin."""
+        try:
+            parsed = urlparse(url)
+            host = parsed.hostname
+            port = parsed.port
+        except ValueError:
+            return None
+        if not parsed.scheme or not host:
+            return None
+        return (parsed.scheme, host.lower(), port)
+
+    def _record_rate_limit_cooldown(self, url: str, requested_delay: float) -> None:
+        """Remembers until when a 429'd origin asked to be left alone, bounded
+        by RATE_LIMIT_COOLDOWN_CAP; the map is purged of expired entries and
+        bounded in size."""
+        key = self._origin_key(url)
+        if key is None or requested_delay <= 0:
+            return
+        now = time.monotonic()
+        self._origin_cooldowns = {k: deadline for k, deadline in self._origin_cooldowns.items() if deadline > now}
+        if len(self._origin_cooldowns) >= _COOLDOWN_MAX_ENTRIES:
+            self._origin_cooldowns.pop(next(iter(self._origin_cooldowns)))
+        self._origin_cooldowns[key] = now + min(requested_delay, RATE_LIMIT_COOLDOWN_CAP)
+
+    def _is_origin_cooling_down(self, url: str) -> bool:
+        """Tells whether the URL's origin is still inside a Retry-After
+        cooldown; expired entries are dropped on the way."""
+        key = self._origin_key(url)
+        if key is None:
+            return False
+        deadline = self._origin_cooldowns.get(key)
+        if deadline is None:
+            return False
+        if time.monotonic() >= deadline:
+            del self._origin_cooldowns[key]
+            return False
+        return True
 
     @staticmethod
     def _get_response_text(response: requests.Response) -> str:
@@ -839,6 +946,15 @@ class Crawler:
 
         while not self._is_timeout_reached():
             url = random.choice(self._config["root_urls"])
+            if self._is_origin_cooling_down(url):
+                # this origin asked (via Retry-After) to be left alone: pick
+                # another root if one is available, otherwise just wait
+                available = [root for root in self._config["root_urls"] if not self._is_origin_cooling_down(root)]
+                if not available:
+                    logging.debug("All root URLs are in a rate-limit cooldown, waiting")
+                    self._sleep_between_requests(minimum=MIN_FAILURE_PAUSE)
+                    continue
+                url = random.choice(available)
             try:
                 response = self._request(url)
                 body = self._get_response_text(response)

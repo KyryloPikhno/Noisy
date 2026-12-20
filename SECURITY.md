@@ -33,14 +33,17 @@ The policy is enforced at three layers:
    when the configuration is loaded.
 2. **DNS pre-flight**: before a request, hostnames are resolved and *every*
    returned address must be public.
-3. **Connect-time check**: the HTTP transport itself refuses non-public IP
-   literals and loopback names *before any TCP packet is sent*, and
-   validates the actual peer address of every socket right after
-   `connect()`, before any TLS handshake or HTTP bytes — whatever hostname
-   or DNS answer led to that connection. This is what defeats **DNS
-   rebinding**: even if a resolver returns a public address during
-   validation and a private one a moment later, the connection to the
-   private address is refused.
+3. **Connect-time checks**: the HTTP transport itself refuses prohibited
+   destinations *before any TCP packet is sent* wherever that is possible —
+   non-public IP literals and loopback names are decided directly, and for
+   hostnames every DNS answer is validated immediately before the
+   connection is attempted. As a final backstop, the actual peer address of
+   every socket is validated right after `connect()`, before any TLS
+   handshake or HTTP bytes — whatever hostname or DNS answer led to that
+   connection. This is what defeats **DNS rebinding**: a resolver that
+   answers with a public address during validation and a private one for
+   the connection itself only ever causes a TCP connection that is closed
+   again before a single application byte is sent.
 
 ### Redirect validation
 
@@ -79,7 +82,11 @@ Crawling is strictly sequential (one request at a time), paced by the
 configured sleeps. Every failure — a failed root, a dead or refused link —
 pauses at least one second before the next attempt, so bursts of rapid-fire
 requests cannot happen even when a page is full of broken links. HTTP 429
-`Retry-After` is honored (bounded) for root URLs and discovered links alike,
+`Retry-After` is honored for root URLs and discovered links alike: the
+in-place pause is bounded (10 seconds), a rate-limited link is blacklisted,
+and a rate-limited origin's root URLs are left alone for the full
+`Retry-After` duration (capped at 1 hour) without affecting other origins.
+Furthermore,
 redirect chains are capped at 5 hops, robots.txt is fetched at most once per
 host per 24 hours, response bodies are truncated at 5 MiB of decoded
 content, and every request carries a 5-second network timeout.
@@ -102,7 +109,10 @@ is refused outright, because its connections cannot be address-checked.
 
 Logged URLs are redacted: credentials, query strings and fragments (which may
 carry tokens or session identifiers) never appear in the log output, and
-error messages never echo credential-bearing configuration values.
+error messages never echo credential-bearing configuration values. The HTTP
+transport library's own DEBUG request lines are redacted too, through a
+logging filter on the urllib3 loggers, so running with `--log debug` does not
+leak query strings either.
 
 ### Stateless traffic
 
@@ -127,6 +137,12 @@ suite's local HTTP server and is not reachable from the CLI.
   address, not the final destination; the DNS pre-flight check still applies
   to the target hostname, but rebinding protection is then only as good as
   the proxy's own egress policy.
+- **A rebinding resolver can still cause a bare TCP handshake.** When a
+  hostname's DNS answer flips to a private address between the pre-connect
+  validation and the connection itself, the TCP connection to that address is
+  established and immediately closed by the peer check. No TLS handshake and
+  no HTTP bytes ever happen on it, but the SYN/accept alone may be observable
+  by an internal service.
 - **Ports are not restricted.** Noisy will connect to any port on a public
   address that a page links to.
 - **Public does not mean safe.** The crawler still follows arbitrary links on
