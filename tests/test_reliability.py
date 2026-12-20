@@ -39,6 +39,17 @@ def make_crawler(**overrides: Any) -> noisy.Crawler:
     return crawler
 
 
+def make_request_crawler(**overrides: Any) -> noisy.Crawler:
+    """A crawler for unit tests that drive _request with a mocked session:
+    the public-destination policy is disabled (tested in test_security.py) so
+    the fake hostnames here never cause a DNS lookup, and robots.txt lookups
+    answer "allowed" without a fetch."""
+    crawler = noisy.Crawler(allow_non_public_destinations=True)
+    crawler.set_config(make_config(**overrides))
+    crawler._robots_allows = mock.Mock(return_value=True)
+    return crawler
+
+
 def make_response(
     content: bytes,
     status_code: int = 200,
@@ -126,10 +137,10 @@ class TestSleepRange:
 
 class TestRateLimiting:
     def test_429_sleeps_for_retry_after_then_raises(self):
-        crawler = make_crawler()
+        crawler = make_request_crawler()
         response = make_response(b"", status_code=429, headers={"Retry-After": "2"})
         with (
-            mock.patch("noisy.requests.get", return_value=response),
+            mock.patch.object(crawler._session, "get", return_value=response),
             mock.patch("noisy.time.sleep") as mock_sleep,
             pytest.raises(requests.exceptions.HTTPError),
         ):
@@ -179,18 +190,18 @@ class TestRateLimiting:
 
 class TestResponseSizeLimit:
     def test_body_is_truncated_at_max_response_size(self):
-        crawler = make_crawler()
+        crawler = make_request_crawler()
         big_body = b"x" * 5000
         with (
-            mock.patch("noisy.requests.get", return_value=make_response(big_body)),
+            mock.patch.object(crawler._session, "get", return_value=make_response(big_body)),
             mock.patch.object(noisy, "MAX_RESPONSE_SIZE", 1000),
         ):
             response = crawler._request("https://a.example/huge")
         assert len(response.content) == 1000
 
     def test_small_body_is_kept_intact(self):
-        crawler = make_crawler()
-        with mock.patch("noisy.requests.get", return_value=make_response(b"<html>tiny</html>")):
+        crawler = make_request_crawler()
+        with mock.patch.object(crawler._session, "get", return_value=make_response(b"<html>tiny</html>")):
             response = crawler._request("https://a.example/tiny")
         assert response.content == b"<html>tiny</html>"
 
@@ -222,7 +233,15 @@ class TestRedirectsAndBadUrls:
 
 class TestConfigValidation:
     def test_empty_root_urls_raises_a_clear_error(self):
-        crawler = make_crawler(root_urls=[])
+        crawler = noisy.Crawler()
+        with pytest.raises(ValueError, match="root_urls"):
+            crawler.set_config(make_config(root_urls=[]))
+
+    def test_crawl_still_guards_against_a_directly_injected_empty_config(self):
+        # set_config validates, but crawl() keeps its own guard for configs
+        # assigned without validation
+        crawler = noisy.Crawler()
+        crawler._config = make_config(root_urls=[])
         with pytest.raises(ValueError, match="root_urls"):
             crawler.crawl()
 
@@ -246,11 +265,11 @@ class TestStreamingTimeout:
     def test_streaming_aborts_when_the_timeout_expires_mid_body(self):
         # a server dripping an endless body cannot stall the crawler past its
         # global timeout: the chunk loop re-checks the deadline
-        crawler = make_crawler(timeout=10)
+        crawler = make_request_crawler(timeout=10)
         crawler._start_time = 0.0
         big_body = b"x" * 200_000
         with (
-            mock.patch("noisy.requests.get", return_value=make_response(big_body)),
+            mock.patch.object(crawler._session, "get", return_value=make_response(big_body)),
             mock.patch("noisy.time.monotonic", return_value=100.0),  # deadline passed
             pytest.raises(noisy.Crawler.CrawlerTimedOut),
         ):

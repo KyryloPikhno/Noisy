@@ -88,11 +88,35 @@ jobs:
             "user_agents": ["noisy-ci-smoke-test"]
           }
           EOF
+          # security regression check: the shipped CLI must refuse a loopback
+          # root URL (the public-destination policy has no CLI escape hatch)
+          if timeout 60 noisy --config /tmp/smoke-config.json --timeout 5; then
+            echo "noisy accepted a loopback root URL; the hardening is broken" >&2
+            exit 1
+          fi
           mkdir /tmp/smoke-site
           echo '<a href="/hub2.html">2</a> <a href="/hub1.html">1</a>' > /tmp/smoke-site/hub1.html
           echo '<a href="/hub1.html">1</a> <a href="/hub2.html">2</a>' > /tmp/smoke-site/hub2.html
           python -m http.server 8808 --bind 127.0.0.1 --directory /tmp/smoke-site &
           SERVER_PID=$!
           sleep 1
-          timeout 60 noisy --config /tmp/smoke-config.json --timeout 10 --log debug
+          # the actual local crawl uses the documented test-only constructor
+          # flag, which is the only way to reach non-public destinations
+          timeout 60 python - <<'PYEOF'
+          import json
+          import logging
+
+          import noisy
+
+          logging.basicConfig(level=logging.DEBUG)
+          with open("/tmp/smoke-config.json") as config_file:
+              config = json.load(config_file)
+          config["timeout"] = 10
+          crawler = noisy.Crawler(allow_non_public_destinations=True)
+          crawler.set_config(config)
+          try:
+              crawler.crawl()
+          finally:
+              crawler.close()
+          PYEOF
           kill "$SERVER_PID"

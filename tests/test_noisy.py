@@ -113,25 +113,40 @@ class ExtractUrlsTests(unittest.TestCase):
         self.assertIn("https://ok.example/ÿþ", urls)  # latin-1 decoding of \xff\xfe
 
 
+def make_request_crawler():
+    """A crawler suitable for unit tests of _request: the public-destination
+    policy is disabled (its own tests live in test_security.py) so no DNS
+    lookup is attempted for the fake hostnames used here."""
+    crawler = noisy.Crawler(allow_non_public_destinations=True)
+    crawler.set_config(make_config())
+    return crawler
+
+
 class RequestTests(unittest.TestCase):
     def test_request_uses_configured_user_agent_and_timeout(self):
-        crawler = noisy.Crawler()
-        crawler.set_config(make_config())
+        crawler = make_request_crawler()
         response = make_response(b"<html></html>")
-        with mock.patch("noisy.requests.get", return_value=response) as mock_get:
+        with (
+            mock.patch.object(crawler, "_robots_allows", return_value=True),
+            mock.patch.object(crawler._session, "get", return_value=response) as mock_get,
+        ):
             result = crawler._request("https://example.com")
         mock_get.assert_called_once_with(
-            "https://example.com", headers={"user-agent": "test-agent"}, timeout=5, stream=True
+            "https://example.com",
+            headers={"user-agent": "test-agent"},
+            timeout=5,
+            stream=True,
+            allow_redirects=False,
         )
         self.assertEqual(result.content, b"<html></html>")
 
     def test_request_raises_on_http_error_status(self):
-        crawler = noisy.Crawler()
-        crawler.set_config(make_config())
+        crawler = make_request_crawler()
         response = make_response(b"<html>oops</html>")
         response.status_code = 500
         with (
-            mock.patch("noisy.requests.get", return_value=response),
+            mock.patch.object(crawler, "_robots_allows", return_value=True),
+            mock.patch.object(crawler._session, "get", return_value=response),
             self.assertRaises(requests.exceptions.HTTPError),
         ):
             crawler._request("https://example.com")
@@ -246,7 +261,10 @@ class CrawlTests(unittest.TestCase):
         crawler.set_config(make_config(max_depth=5))
         crawler._start_time = time.monotonic()
         crawler._links = ["https://dead.example/page"]
-        with mock.patch.object(crawler, "_request", side_effect=requests.exceptions.ConnectionError):
+        with (
+            mock.patch.object(crawler, "_request", side_effect=requests.exceptions.ConnectionError),
+            mock.patch("noisy.time.sleep"),  # failures are paced
+        ):
             crawler._browse_from_links()
         self.assertEqual(crawler._links, [])
         self.assertIn("https://dead.example/page", crawler._config["blacklisted_urls"])

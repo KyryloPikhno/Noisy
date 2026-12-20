@@ -10,6 +10,7 @@ Requires Python 3.11 or later.
 
 - **The crawler follows external links.** Noisy starts from the `root_urls` in your config file, but it then randomly follows links found on those pages, which may lead to third-party websites. A safe set of starting URLs does **not** guarantee that every subsequently visited URL will be safe, appropriate or legal to access in your jurisdiction. Review and adjust `root_urls` and `blacklisted_urls` to match your own requirements before running Noisy.
 - **Synthetic traffic has privacy limitations.** Noisy adds noise to your traffic data, but it does not anonymize you. Your ISP and network observers still see your real traffic, generated requests originate from your IP address, and automated noise may be distinguishable from genuine browsing by timing or behavioral analysis. Noisy is not a substitute for privacy tools such as a VPN or Tor.
+- **Security model.** Noisy only speaks `http`/`https`, refuses to connect to localhost, private, link-local and other non-public addresses (validated per DNS answer *and* at connect time, so DNS rebinding is caught), re-validates every redirect hop, rejects URLs with embedded credentials, honors `robots.txt`, keeps TLS certificate verification on, and redacts query strings and credentials from logs. See [SECURITY.md](SECURITY.md) for the full model and its limitations.
 
 ## Getting Started
 
@@ -34,7 +35,7 @@ pip install .
 noisy --config config.json
 ```
 
-**Or** just install the single dependency (`requests`) and run the script directly:
+**Or** just install the dependencies (`requests` and `urllib3`) and run the script directly:
 
 ```
 pip install -r requirements.txt
@@ -59,11 +60,29 @@ only the config file argument is required.
 ### Reliability behavior
 
 - **Timeout.** `--timeout` (or the `timeout` config key) is honored on every path, including unreachable root URLs, pages without links and mid-download of a slow response body, and is measured with a monotonic clock, so wall-clock changes (NTP sync, DST) cannot stall or kill the crawler. With `"timeout": false` the crawler runs until interrupted. One known limitation: a single in-flight request (including its redirect chain) can overshoot the deadline by up to its own network timeout (5 seconds per hop), since `requests` offers no overall deadline for a request.
-- **Pacing.** The crawler sleeps between `min_sleep` and `max_sleep` seconds after each visited page. A failing or link-less root URL is retried after at least 1 second even when the sleeps are configured to zero, so a dead URL is never hammered in a tight loop. `min_sleep` equal to `max_sleep` is allowed (a fixed pace).
-- **Rate limiting.** An HTTP `429 Too Many Requests` answer is honored: the crawler pauses for the `Retry-After` duration — both the numeric and the HTTP-date form are understood — capped at 10 seconds and by the remaining timeout, and blacklists the URL, so it is never retried earlier than the server asked (it is not retried at all).
+- **Pacing.** The crawler sleeps between `min_sleep` and `max_sleep` seconds after each visited page. Every failure — a failing or link-less root URL, a dead or refused link — pauses at least 1 second even when the sleeps are configured to zero, so broken URLs are never hammered in a tight loop. `min_sleep` equal to `max_sleep` is allowed (a fixed pace).
+- **Rate limiting.** An HTTP `429 Too Many Requests` answer is honored for root URLs and discovered links alike: the crawler pauses for the `Retry-After` duration — both the numeric and the HTTP-date form are understood — capped at 10 seconds and by the remaining timeout. A rate-limited *discovered link* is blacklisted and never retried. A rate-limited *root URL* stays in the pool (roots are the operator's own list) and may be picked again after the capped pause, so a `Retry-After` longer than 10 seconds is not fully waited out for roots.
 - **Response size.** Response bodies are streamed and truncated at 5 MiB of decoded (decompressed) content, so neither a huge page nor a compressed bomb can exhaust memory.
-- **Errors.** Malformed URLs, connection failures, redirects and HTTP error statuses are handled gracefully: the offending link is blacklisted and crawling continues. An empty `root_urls` list is reported as a configuration error at startup.
+- **Errors.** Malformed URLs, connection failures, redirects and HTTP error statuses are handled gracefully: the offending link is blacklisted and crawling continues. Configuration problems (missing keys, wrong types, out-of-range values, invalid root URLs) are reported with an actionable error at startup.
 - **Shutdown.** `SIGINT` (Ctrl-C) and `SIGTERM` both shut the crawler down cleanly.
+
+### Security behavior
+
+Noisy refuses to generate traffic to anything that is not the public web; the full model lives in [SECURITY.md](SECURITY.md). The configuration file gains one optional key:
+
+- `allowed_domains` — a list of bare hostnames (for example `["example.com"]`). When present and non-empty, Noisy only visits those domains and their subdomains, and every root URL must match. When absent, all public destinations are allowed (subject to `blacklisted_urls`, which keeps its existing substring semantics).
+
+Intentional behavior changes compared to earlier versions, all security-driven:
+
+- `ftp://` links found in pages are no longer followed (only `http`/`https`).
+- Root URLs and links pointing at localhost, private or otherwise non-public addresses are rejected; previously they would be fetched.
+- URLs with embedded credentials (`http://user:pass@host/`) are rejected.
+- `robots.txt` is now honored (missing robots.txt means everything is allowed; an unreachable host or a server error conservatively disallows it; rules are cached for at most 24 hours, the RFC 9309 cap).
+- Proxy environment variables (`HTTP_PROXY`/`HTTPS_PROXY`), `.netrc` credentials and CA-bundle overrides are ignored (`trust_env` is off), and SOCKS proxies are refused; previously environment proxies were honored silently. Users who need a proxy should route Noisy at the network level (VPN, transparent proxy, network namespace).
+- Redirects are followed manually with at most 5 hops per request, and each hop is validated like any other URL.
+- Logged URLs are redacted: credentials and query strings never appear in logs.
+- Cookies are never stored or replayed, so the generated requests cannot be linked together by a tracking cookie (one shared connection pool is used, but it stays stateless).
+- Invalid configurations (wrong types, negative sleeps, `min_sleep > max_sleep`, non-positive `max_depth`, bad root URLs) now fail at startup with a clear message instead of misbehaving at runtime.
 
 ###  Output
 ```
