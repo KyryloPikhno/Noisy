@@ -108,19 +108,87 @@ DEBUG:urllib3.connectionpool:https://www.reddit.com:443 "GET /user/Saditon HTTP/
 ...
 ```
 
-## Build Using Docker
+## Docker
 
-1. Build the image
+The image is multi-stage, based on the official `python:3.13-alpine` image, installs Noisy from its Python packaging, and runs as a dedicated non-root user (UID 65532). It works on `linux/amd64` and `linux/arm64` (including Apple Silicon), and the same base image also provides `linux/arm/v6` and `linux/arm/v7` for older Raspberry Pi models — the separate `Dockerfile.pi` is gone; one `Dockerfile` now covers every platform.
 
-`docker build -t noisy .`
+### Build and run
 
-**Or** if you'd like to build it for a **Raspberry Pi** (running Raspbian stretch):
+1. Build the image:
 
-`docker build -f Dockerfile.pi -t noisy .`
+   ```
+   docker build -t noisy .
+   ```
 
-2. Create the container and run:
+2. Run it (the bundled `config.json` is baked in at `/app/config.json`):
 
-`docker run -it noisy --config config.json`
+   ```
+   docker run -it --rm noisy
+   ```
+
+   CLI arguments are passed straight through:
+
+   ```
+   docker run -it --rm noisy --config /app/config.json --log debug --timeout 300
+   ```
+
+### Hardened run (recommended)
+
+The container needs no privileges, no writable filesystem and no inbound ports:
+
+```
+docker run -d --rm \
+  --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  noisy
+```
+
+`docker stop` sends `SIGTERM`, which Noisy handles for a clean shutdown.
+
+### Custom configuration
+
+Mount your config file read-only and point Noisy at it:
+
+```
+docker run -it --rm --read-only \
+  -v "$PWD/my-config.json:/config/config.json:ro" \
+  noisy --config /config/config.json
+```
+
+(Mounting over the default `/app/config.json` works too.)
+
+### Docker Compose
+
+A minimal `compose.yaml` with the hardened defaults ships in the repository root:
+
+```
+docker compose up --build
+```
+
+To generate more noise, scale the service out:
+
+```
+docker compose up --build --scale noisy=3
+```
+
+### Multi-platform builds
+
+With Docker Buildx you can build for another architecture or several at once (for example on an Apple Silicon machine building for an amd64 server or a Raspberry Pi):
+
+```
+docker buildx build --platform linux/amd64,linux/arm64 -t noisy .
+```
+
+Add `--platform linux/arm/v7` (Pi 2/Zero 2) or `linux/arm/v6` (Pi 1/Zero) as needed. To run the result locally, build a single platform with `--load`; `--push` is for publishing to your own registry.
+
+### Troubleshooting
+
+- **`exec format error`** — the image was built for a different CPU architecture; rebuild with the right `--platform` (or let Docker pick the native one).
+- **No output** — logs go to stdout; use `docker logs -f <container>`. Python output is unbuffered in the image, so output appears immediately.
+- **Config errors at startup** — invalid configurations fail fast with an actionable message and exit code 1; check `docker logs`. Remember that root URLs pointing at localhost/private addresses are rejected by design (see [SECURITY.md](SECURITY.md)).
+- **Read-only filesystem errors** — the app itself writes nothing; if you add tooling that needs scratch space, add `--tmpfs /tmp`.
+- **Old Raspberry Pi (ARMv6/v7)** — builds use the same `Dockerfile` via `--platform`; 32-bit builds are not exercised in CI, so report issues if you hit any.
 
 ## Development
 
@@ -140,7 +208,7 @@ python -m pytest --cov=noisy --cov-report=term-missing
 python -m unittest discover -s tests
 ```
 
-Continuous integration runs on GitHub Actions (see `.github/workflows/ci.yml`): Ruff lint and format checks, the test suite with coverage on Python 3.11–3.14, a package build, and CLI smoke tests on every pull request and push to `master`.
+Continuous integration runs on GitHub Actions (see `.github/workflows/ci.yml`): Ruff lint and format checks, the test suite with coverage on Python 3.11–3.14, a package build, CLI smoke tests, and a multi-platform Docker build (amd64 + arm64) with container smoke tests, on every pull request and push to `master`.
 
 ## Some examples
 

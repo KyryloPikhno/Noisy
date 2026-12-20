@@ -1,0 +1,9 @@
+# Keep the build context minimal: ignore everything, then allow only the
+# files the image build actually needs.
+*
+!noisy.py
+!pyproject.toml
+!requirements.txt
+!README.md
+!LICENSE
+!config.json
