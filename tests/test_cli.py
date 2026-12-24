@@ -208,6 +208,18 @@ class TestInvalidValues:
         assert "--timeout" in capsys.readouterr().err
 
 
+class TestConfigFileEncoding:
+    def test_a_config_file_that_is_not_utf8_fails_with_an_actionable_message(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        config_file = tmp_path / "config.json"
+        config_file.write_bytes(json.dumps(make_config(), ensure_ascii=False).encode("utf-8") + b" \xe9")
+        with pytest.raises(SystemExit) as exc_info:
+            noisy.main(["--config", str(config_file), "--validate-config"])
+        assert exc_info.value.code == noisy.EXIT_ERROR
+        assert any("is not UTF-8 encoded" in message for message in caplog.messages)
+
+
 class TestVersion:
     def test_version_prints_the_package_version_and_exits_cleanly(self, capsys: pytest.CaptureFixture[str]):
         with pytest.raises(SystemExit) as exc_info:
@@ -246,6 +258,101 @@ class TestVersion:
         monkeypatch.setattr(noisy.cli.importlib.metadata, "version", not_installed)
         monkeypatch.setattr(noisy.cli.tomllib, "load", unreadable)
         assert noisy.cli.resolve_version() == "unknown"
+
+    def test_a_source_tree_that_was_never_installed_reports_its_pyproject(self, monkeypatch: pytest.MonkeyPatch):
+        def not_installed(name: str) -> None:
+            raise noisy.cli.importlib.metadata.PackageNotFoundError(name)
+
+        monkeypatch.setattr(noisy.cli.importlib.metadata, "distribution", not_installed)
+        monkeypatch.setattr(noisy.cli.importlib.metadata, "version", not_installed)
+        assert noisy.cli.resolve_version() == PYPROJECT_VERSION
+
+    def make_installation(
+        self, monkeypatch: pytest.MonkeyPatch, root: Path, metadata_dir: str, version: str, record: str | None
+    ) -> Path:
+        """Lays out a "noisy" package next to a metadata directory, the way
+        an installer would, and makes it the first distribution found.
+        Returns the path of the laid-out noisy/cli.py."""
+        package = root / "noisy"
+        package.mkdir(parents=True)
+        module = package / "cli.py"
+        module.write_text("# a copy of noisy.cli\n", encoding="utf-8")
+        metadata = root / metadata_dir
+        metadata.mkdir()
+        header = f"Metadata-Version: 2.1\nName: noisy\nVersion: {version}\n"
+        (metadata / ("METADATA" if metadata_dir.endswith(".dist-info") else "PKG-INFO")).write_text(header, "utf-8")
+        (metadata / "SOURCES.txt").write_text("noisy/cli.py\n", encoding="utf-8")
+        if record is not None:
+            (metadata / "RECORD").write_text(record, encoding="utf-8")
+        monkeypatch.syspath_prepend(str(root))
+        return module
+
+    def write_stray_pyproject(self, directory: Path, version: str) -> None:
+        (directory / "pyproject.toml").write_text(f'[project]\nname = "noisy"\nversion = "{version}"\n', "utf-8")
+
+    def test_a_wheel_installation_is_not_overridden_by_a_pyproject_next_to_it(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        # regression test: any pyproject.toml of a project named "noisy" that
+        # happened to sit next to the installed package (a --target directory
+        # inside a checkout, a vendored copy, ...) replaced the version of
+        # the code actually installed
+        site_packages = tmp_path / "site-packages"
+        module = self.make_installation(
+            monkeypatch, site_packages, "noisy-9.9.9.dist-info", "9.9.9", record="noisy/cli.py,,\nnoisy/__init__.py,,\n"
+        )
+        self.write_stray_pyproject(site_packages, "0.0.1")
+        monkeypatch.setattr(noisy.cli, "__file__", str(module))
+        assert noisy.cli.resolve_version() == "9.9.9"
+
+    def test_a_wheel_installation_without_any_pyproject_reports_its_metadata(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        module = self.make_installation(
+            monkeypatch, tmp_path / "site-packages", "noisy-9.9.9.dist-info", "9.9.9", record="noisy/cli.py,,\n"
+        )
+        monkeypatch.setattr(noisy.cli, "__file__", str(module))
+        assert noisy.cli.resolve_version() == "9.9.9"
+
+    def test_the_checkout_still_wins_over_another_installed_copy(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+        # a wheel of another version is installed, but the code that runs is
+        # the checkout: the installation's record does not cover this file
+        self.make_installation(
+            monkeypatch, tmp_path / "site-packages", "noisy-9.9.9.dist-info", "9.9.9", record="noisy/cli.py,,\n"
+        )
+        assert noisy.cli.resolve_version() == PYPROJECT_VERSION
+
+    def test_an_editable_installation_reports_the_checkout_version(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        # an editable install records only its path hook; the code and its
+        # pyproject.toml stay in the checkout, whose version may have moved on
+        checkout = tmp_path / "checkout"
+        site_packages = tmp_path / "site-packages"
+        self.make_installation(
+            monkeypatch,
+            site_packages,
+            "noisy-0.0.1.dist-info",
+            "0.0.1",
+            record="__editable__.noisy-0.0.1.pth,,\nnoisy-0.0.1.dist-info/METADATA,,\n",
+        )
+        module = checkout / "noisy" / "cli.py"
+        module.parent.mkdir(parents=True)
+        module.write_text("# the checkout\n", encoding="utf-8")
+        self.write_stray_pyproject(checkout, "2.0.0")
+        monkeypatch.setattr(noisy.cli, "__file__", str(module))
+        assert noisy.cli.resolve_version() == "2.0.0"
+
+    def test_build_metadata_left_in_a_checkout_does_not_outrank_its_pyproject(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        # an egg-info directory in a source tree lists the sources but is
+        # not an installation record, and goes stale when the version is bumped
+        checkout = tmp_path / "checkout"
+        module = self.make_installation(monkeypatch, checkout, "noisy.egg-info", "0.0.1", record=None)
+        self.write_stray_pyproject(checkout, "2.0.0")
+        monkeypatch.setattr(noisy.cli, "__file__", str(module))
+        assert noisy.cli.resolve_version() == "2.0.0"
 
 
 class TestValidateConfig:

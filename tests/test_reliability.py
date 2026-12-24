@@ -228,7 +228,7 @@ class TestRedirectsAndBadUrls:
         with mock.patch("noisy.crawler.time.sleep"):
             crawler._browse_from_links()
         assert crawler._links == []
-        assert "http://[invalid-ipv6/" in crawler._config["blacklisted_urls"]
+        assert "http://[invalid-ipv6/" in crawler._dead_links
 
 
 class TestConfigValidation:

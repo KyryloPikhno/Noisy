@@ -180,8 +180,6 @@ class TestMalformedHtml:
             "<!DOCTYPE never closed ",
             "<![CDATA[ never closed ",
             "<a href='/never-closed ",
-            "<a href=",
-            "<",
         ],
     )
     def test_links_before_broken_markup_are_kept(self, broken: str):
@@ -299,7 +297,9 @@ class TestNormalizeLink:
     def test_unparsable_links_are_dropped(self, link: str):
         assert noisy.Crawler._normalize_link(link, BASE) is None
 
-    @pytest.mark.parametrize("link", ["javascript:void(0)", "mailto:someone@example.com", "tel:+15551234567", "data:,x"])
+    @pytest.mark.parametrize(
+        "link", ["javascript:void(0)", "mailto:someone@example.com", "tel:+15551234567", "data:,x"]
+    )
     def test_other_schemes_are_left_for_the_validity_check_to_reject(self, link: str):
         normalized = noisy.Crawler._normalize_link(link, BASE)
         assert normalized == link

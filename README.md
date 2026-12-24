@@ -113,6 +113,13 @@ run statistics:
 
 "HTTP requests sent" is the wire-level total: every request, redirect hops and `robots.txt` lookups included. A *page fetch* is one attempt to visit a root URL or discovered link; each ends as exactly one of successful, failed (network/HTTP error) or blocked by a security policy (non-public address, blacklist, `robots.txt`, rate-limit cooldown, …), so nothing is double-counted. Redirect hops and `robots.txt` lookups appear only in their own counters — in particular, a host simply missing `robots.txt` is not reported as a failure.
 
+What exactly each counter measures:
+
+- **HTTP requests sent** counts a request when it is *issued*, not when it is answered: a request that ends in a timeout, a reset or a failed connection was still sent and is counted. A request refused by a policy is never issued, and a URL the HTTP library cannot address (a host name it cannot encode, for example) is given up on before anyone is contacted; neither is counted. The same goes for a connection that the transport's own address guard stops before any request byte is sent — that is a *blocked* page, not a failed one.
+- **redirects followed** counts a redirect once the request to its target has been issued. A redirect to a refused destination (wrong scheme, blacklisted, outside `allowed_domains`, non-public, cooling down) is not followed and not counted.
+- **robots.txt fetches** counts lookups started (cache misses), successful or not; each of their requests is part of "HTTP requests sent".
+- A page can be *blocked* or even *failed* (its host does not resolve) without any request being sent, so the page counters are not bounded by "HTTP requests sent" in either direction. A page fetch cut short by the global timeout or by Ctrl-C/SIGTERM is counted as attempted (and its request as sent) but gets no outcome.
+
 #### Exit codes
 
 | Code | Meaning |
@@ -125,11 +132,15 @@ Conflicting options are rejected with exit code 2: `-q` with `-v`, `--log` with 
 
 ### Reliability behavior
 
-- **Timeout.** `--timeout` (or the `timeout` config key) is honored on every path, including unreachable root URLs, pages without links and mid-download of a slow response body, and is measured with a monotonic clock, so wall-clock changes (NTP sync, DST) cannot stall or kill the crawler. With `"timeout": false` the crawler runs until interrupted. One known limitation: a single in-flight request (including its redirect chain) can overshoot the deadline by up to its own network timeout (5 seconds per hop), since `requests` offers no overall deadline for a request.
+- **Timeout.** `--timeout` (or the `timeout` config key) is honored on every path, including unreachable root URLs, pages without links and mid-download of a slow response body, and is measured with a monotonic clock, so wall-clock changes (NTP sync, DST) cannot stall or kill the crawler. With `"timeout": false` the crawler runs until interrupted. One known limitation: there is no overall deadline for a single in-flight request. The 5-second network timeout applies to each wait for data (the connection, the response headers, each read of the body), and the deadline is only checked between 64 KiB pieces of a response body — not between redirect hops — so a request normally overshoots the deadline by at most about 5 seconds per hop, but a server that deliberately keeps trickling bytes can hold one request open for much longer.
 - **Pacing.** The crawler sleeps between `min_sleep` and `max_sleep` seconds after each visited page. Every failure — a failing or link-less root URL, a dead or refused link — pauses at least 1 second even when the sleeps are configured to zero, so broken URLs are never hammered in a tight loop. `min_sleep` equal to `max_sleep` is allowed (a fixed pace).
-- **Rate limiting.** An HTTP `429 Too Many Requests` answer is honored for root URLs and discovered links alike: the crawler pauses in place for the `Retry-After` duration — both the numeric and the HTTP-date form are understood — capped at 10 seconds and by the remaining timeout. A rate-limited *discovered link* is blacklisted and never retried. The full `Retry-After` duration (capped at 1 hour) is also remembered as a per-origin cooldown: the rate-limited origin is not contacted again until it passes — whether through root URLs, discovered links or redirects (default and explicit default ports count as the same origin) — while other hosts keep being crawled.
+- **Rate limiting.** An HTTP `429 Too Many Requests` answer is honored for root URLs and discovered links alike: the crawler pauses in place for the `Retry-After` duration — both the numeric and the HTTP-date form are understood — capped at 10 seconds and by the remaining timeout. A missing or unusable `Retry-After` (not a number, `NaN`, negative, an invalid date) means a 1-second pause and cooldown; an absurdly large or infinite one is simply capped. A rate-limited *discovered link* is given up on and not retried. The full `Retry-After` duration (capped at 1 hour) is also remembered as a per-origin cooldown: the rate-limited origin is not contacted again until it passes — whether through root URLs, discovered links or redirects (default and explicit default ports count as the same origin) — while other hosts keep being crawled.
 - **Response size.** Response bodies are streamed and truncated at 5 MiB of decoded (decompressed) content, so neither a huge page nor a compressed bomb can exhaust memory.
-- **Errors.** Malformed URLs, connection failures, redirects and HTTP error statuses are handled gracefully: the offending link is blacklisted and crawling continues. Configuration problems (missing keys, wrong types, out-of-range values, invalid root URLs) are reported with an actionable error at startup.
+- **Errors.** Malformed URLs, connection failures, redirects and HTTP error statuses are handled gracefully: the offending link is given up on (see *Dead links* below) and crawling continues. Configuration problems (missing keys, wrong types, out-of-range or non-finite values, user agents that cannot be sent, invalid root URLs) are reported with an actionable error at startup.
+- **Links.** Links are taken from the `href` of `<a>` and `<area>` elements only, with the standard library's HTML parser: an `href` that merely appears in text, a comment, a script, a style sheet or on `<link>`/`<base>` is not a link. Quoted and unquoted attributes, any letter case and HTML character references (`&amp;`) are understood, and malformed HTML never fails a page — markup that is never closed swallows the rest of the page, as it does in a browser. Links are resolved like a browser resolves them (relative paths, `//host/path?query`, `?query`), fragments are dropped, and a URL that a page links to several times counts once. Links longer than 8192 characters are not followed.
+- **Dead links.** A link that fails, is refused, or leads to a page with fewer than two links is not picked again for the rest of the run. Only that exact URL is given up on; up to 10 000 of them are remembered (the oldest are forgotten first), so a long run uses a bounded amount of memory.
+- **Blacklist.** A `blacklisted_urls` entry matches when it occurs *anywhere* in a URL (plain substring matching): `"bit.ly"` also matches `rabbit.ly`, and `".iso"` also matches `www.iso.org`. Write entries as specifically as you need them (`"https://bit.ly/"`, `"//bit.ly/"`). Scheme and host are matched case-insensitively (`https://BIT.LY/x` is blocked by `"bit.ly"`); paths and query strings are case-sensitive. An empty entry is rejected, because it would match every URL.
+- **Configuration file.** The file is read as UTF-8 (a byte order mark is accepted), whatever the locale of the machine. `min_sleep` and `max_sleep` must be finite numbers between 0 and 31 536 000 seconds (one year); `timeout` must be `false` or a number of seconds ≥ 0. `NaN` and `Infinity`, which Python's JSON parser accepts although JSON has no such values, are rejected (an infinite `timeout` is accepted and means the same as `false`).
 - **Shutdown.** `SIGINT` (Ctrl-C) and `SIGTERM` both shut the crawler down cleanly.
 
 ### Security behavior
@@ -149,6 +160,21 @@ Intentional behavior changes compared to earlier versions, all security-driven:
 - Logged URLs are redacted: credentials and query strings never appear in logs.
 - Cookies are never stored or replayed, so the generated requests cannot be linked together by a tracking cookie (one shared connection pool is used, but it stays stateless).
 - Invalid configurations (wrong types, negative sleeps, `min_sleep > max_sleep`, non-positive `max_depth`, bad root URLs) now fail at startup with a clear message instead of misbehaving at runtime.
+
+### Crawler correctness changes
+
+Intentional behavior changes of the crawler-correctness fixes (link extraction, statistics, `Retry-After`, blacklist). The configuration format, the command line and the public Python API are unchanged.
+
+- **Only hyperlinks are followed.** `href` values outside `<a>`/`<area>` (style sheets and icons on `<link>`, `data-href`, text, comments, scripts) are no longer treated as links, while unquoted and upper-case `href` attributes, previously missed, now are. Character references are decoded (`&amp;` → `&`), fragments are dropped, and duplicate links on a page count once. A page that repeats a single link is therefore a dead end, as a page with one link always was. Links longer than 8192 characters are ignored.
+- **Protocol-relative links keep their query string** (`//host/path?x=1` used to be requested as `//host/path`), and absolute links are normalized (lower-case scheme, no fragment).
+- **Dead links are remembered exactly and separately.** They used to be appended to `blacklisted_urls`, whose entries match as substrings — so one dead `https://site/` link silently blacklisted the whole site, including that root URL and its `robots.txt`. The `blacklisted_urls` list of the configuration is no longer modified while crawling.
+- **The blacklist ignores the letter case of scheme and host.** A link written as `https://BIT.LY/x` is now blocked by `"bit.ly"`. Substring matching itself is unchanged.
+- **The `robots.txt` lookup of a host is exempt from the blacklist.** An entry such as `".txt"` used to make every `robots.txt` look unreachable, which disallowed every page of every host. The lookup is only made for a host one of whose pages already passed the blacklist; redirects of the lookup, and every other policy, still apply to it.
+- **Statistics.** "HTTP requests sent" now includes requests that got no answer (timeouts, resets, failed connections), which were missing before; "redirects followed" no longer counts redirects that were refused; a connection refused by the connect-time address guard is counted as blocked instead of failed.
+- **`Retry-After`.** `NaN` and negative values used to mean "no pause and no cooldown" and now mean the 1-second default; dates without a time zone are read as GMT instead of being ignored; a date with an overflowing field no longer crashes the crawler.
+- **Stricter configuration validation.** Rejected at startup instead of failing later: `NaN`/`Infinity` and numbers larger than one year for `min_sleep`/`max_sleep`, `NaN` and integers too large for the clock for `timeout`, user agents that cannot be sent as an HTTP header (leading whitespace, line breaks, characters outside ISO-8859-1), and empty `blacklisted_urls` entries. Configuration files are read as UTF-8 regardless of the locale.
+- **`--version`.** For an installed copy the installed package's metadata is authoritative; a `pyproject.toml` that happens to sit next to the installation directory is no longer consulted. Source checkouts and editable installations still report the version of their own `pyproject.toml`.
+- **Logs.** Non-printable characters in logged URLs are percent-encoded; a root URL refused by a policy is reported as `Root URL refused: <reason>` instead of `Error connecting to root url`; reaching `max_depth` is no longer reported as a dead end.
 
 ###  Output
 ```
@@ -265,18 +291,19 @@ noisy/
 ├── __init__.py      public API re-exports: Crawler, CrawlStats, BlockedRequestError, main, EXIT_*
 ├── __main__.py      `python -m noisy`
 ├── cli.py           argument parsing, logging setup, --version/--validate-config/--dry-run/--stats, main()
-├── crawler.py       the Crawler: guarded request path, redirects, rate-limit cooldowns, link extraction, crawl loop
+├── crawler.py       the Crawler: guarded request path, redirects, rate-limit cooldowns, link filtering, crawl loop
+├── links.py         HTML link extraction: the href of <a>/<area> elements, via the standard library's HTML parser
 ├── robots.py        robots.txt verdicts: bounded, TTL-expiring per-origin cache fed by the crawler's request path
 ├── http_client.py   hardened requests session and connection classes that refuse non-public peers
-├── config.py        configuration validation and normalization (the config itself stays a plain JSON dict)
-├── security.py      stateless policy primitives: public-address checks, URL structure checks, log redaction
+├── config.py        configuration validation and normalization (the config itself stays a plain JSON dict), blacklist matching
+├── security.py      stateless policy primitives: public-address checks, URL structure checks, log redaction and sanitizing
 ├── stats.py         CrawlStats counters and their --stats rendering
 ├── exceptions.py    BlockedRequestError, CrawlerTimedOut
 └── constants.py     tunable limits, defaults and CLI exit codes
 noisy.py             backward-compatible launcher for `python noisy.py` (not part of the installed package)
 ```
 
-Layering, top to bottom: `cli` drives `crawler`; `crawler` composes `robots`, `http_client` and `config`; those rest on `security`; and `stats`, `exceptions` and `constants` are leaf modules. The security controls live in two places by design: `security`/`http_client` enforce the transport-level policy (every connection's peer must be a public address, even after redirects or DNS changes), while `crawler` enforces the per-URL policy (scheme, credentials, blacklist, allowlist, robots.txt, cooldowns) before any connection is attempted.
+Layering, top to bottom: `cli` drives `crawler`; `crawler` composes `robots`, `http_client`, `config` and `links`; the first three rest on `security`; and `links`, `stats`, `exceptions` and `constants` are leaf modules. The security controls live in two places by design: `security`/`http_client` enforce the transport-level policy (every connection's peer must be a public address, even after redirects or DNS changes), while `crawler` enforces the per-URL policy (scheme, credentials, blacklist, allowlist, robots.txt, cooldowns) before any connection is attempted.
 
 ## Development
 

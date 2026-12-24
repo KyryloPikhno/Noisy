@@ -682,7 +682,7 @@ class TestRobots:
         run_crawl(crawler)
 
         assert not any(path.startswith("/secret") for path in site.requested_paths)
-        assert any("/secret" in url for url in crawler._config["blacklisted_urls"])
+        assert any("/secret" in url for url in crawler._dead_links)
 
     def test_robots_is_fetched_once_per_host(self, site: LocalSite):
         site.add_hub_pages()
@@ -1019,5 +1019,5 @@ class TestRetryAfterCooldowns:
         ):
             crawler._browse_from_links()
         assert crawler._links == []
-        assert "http://cooling.example/a" not in crawler._config["blacklisted_urls"]
+        assert "http://cooling.example/a" not in crawler._dead_links
         assert mock_sleep.call_args_list[0].args[0] >= noisy.MIN_FAILURE_PAUSE  # the skip is paced

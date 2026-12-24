@@ -7,8 +7,11 @@ interface); this module only checks and normalizes it.
 from __future__ import annotations
 
 import logging
+import re
+from collections.abc import Iterable
 from typing import Any, NoReturn
 
+from noisy.constants import MAX_SLEEP_SECONDS
 from noisy.security import (
     is_ip_literal,
     is_public_address,
@@ -19,6 +22,9 @@ from noisy.security import (
 
 REQUIRED_CONFIG_KEYS = ("root_urls", "user_agents", "max_depth", "min_sleep", "max_sleep", "timeout")
 KNOWN_CONFIG_KEYS = frozenset((*REQUIRED_CONFIG_KEYS, "blacklisted_urls", "allowed_domains"))
+
+# the scheme and authority of an absolute URL: its case-insensitive part
+_URL_ORIGIN = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]*")
 
 
 def host_matches_domains(host: str, domains: list[str] | None) -> bool:
@@ -32,6 +38,36 @@ def host_matches_domains(host: str, domains: list[str] | None) -> bool:
         return True
     host = host.lower().rstrip(".")
     return any(host == domain or host.endswith("." + domain) for domain in domains)
+
+
+def url_matches_blacklist(url: str, patterns: Iterable[str]) -> bool:
+    """
+    Checks a URL against the "blacklisted_urls" patterns. A pattern matches
+    when it occurs anywhere in the URL (plain substring matching, the
+    long-standing behavior: "bit.ly" also matches "rabbit.ly"). The URL is
+    tried as written and with its scheme and host in lowercase, because
+    those are case-insensitive: "https://BIT.LY/x" is the same destination
+    as "https://bit.ly/x". Paths and queries stay case-sensitive.
+    """
+    origin = _URL_ORIGIN.match(url)
+    lowered = url if origin is None else origin.group(0).lower() + url[origin.end() :]
+    forms = {url, lowered}  # a single form when the URL is already in lowercase
+    return any(pattern in form for pattern in patterns for form in forms)
+
+
+def is_sendable_header_value(value: str) -> bool:
+    """
+    Tells whether a string can be sent as an HTTP header value by the HTTP
+    stack: no line breaks (header injection), no leading whitespace, and
+    only characters the wire encoding (ISO-8859-1) can represent.
+    """
+    if value[:1].isspace() or "\r" in value or "\n" in value:
+        return False
+    try:
+        value.encode("latin-1")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def validate_config(config: dict[str, Any], *, allow_non_public_destinations: bool = False) -> None:
@@ -66,9 +102,19 @@ def validate_config(config: dict[str, Any], *, allow_non_public_destinations: bo
 
     check_string_list("root_urls", config["root_urls"], allow_empty=False)
     check_string_list("user_agents", config["user_agents"], allow_empty=False)
-    if any(not agent.strip() for agent in config["user_agents"]):
-        fail('"user_agents" entries must be non-empty strings')
+    for index, agent in enumerate(config["user_agents"]):
+        if not agent.strip():
+            fail('"user_agents" entries must be non-empty strings')
+        if not is_sendable_header_value(agent):
+            # the entry itself is not echoed: it may contain control characters
+            fail(
+                f"user_agents[{index}] cannot be sent as an HTTP header: it must not start with whitespace "
+                "or contain line breaks or characters outside ISO-8859-1"
+            )
     check_string_list("blacklisted_urls", config.setdefault("blacklisted_urls", []), allow_empty=True)
+    if "" in config["blacklisted_urls"]:
+        # the empty string is a substring of every URL
+        fail('"blacklisted_urls" entries must be non-empty strings: an empty entry would match every URL')
 
     allowed_domains = config.get("allowed_domains")
     if allowed_domains is not None:
@@ -82,10 +128,27 @@ def validate_config(config: dict[str, Any], *, allow_non_public_destinations: bo
             normalized_domains.append(cleaned)
         config["allowed_domains"] = normalized_domains
 
+    def seconds(value: Any) -> float | None:
+        """The value as a number of seconds, or None when the clock
+        arithmetic cannot work with it: not a number (booleans included),
+        negative, NaN, or an integer too large for a float."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        try:
+            number = float(value)
+        except OverflowError:
+            return None
+        # false for NaN, which compares false with everything
+        return number if number >= 0 else None
+
     for key in ("min_sleep", "max_sleep"):
         value = config[key]
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
-            fail(f'"{key}" must be a number of seconds >= 0, got {value!r}')
+        number = seconds(value)
+        if number is None or number > MAX_SLEEP_SECONDS:
+            fail(
+                f'"{key}" must be a finite number of seconds between 0 and {MAX_SLEEP_SECONDS} (one year), '
+                f"got {value!r}"
+            )
     if config["min_sleep"] > config["max_sleep"]:
         fail(f'"min_sleep" ({config["min_sleep"]!r}) must not exceed "max_sleep" ({config["max_sleep"]!r})')
 
@@ -94,7 +157,8 @@ def validate_config(config: dict[str, Any], *, allow_non_public_destinations: bo
         fail(f'"max_depth" must be an integer >= 1, got {max_depth!r}')
 
     timeout = config["timeout"]
-    if timeout is not False and (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout < 0):
+    # an infinite timeout is harmless: it means the same as false
+    if timeout is not False and seconds(timeout) is None:
         fail(f'"timeout" must be false or a number of seconds >= 0, got {timeout!r}')
 
     for index, url in enumerate(config["root_urls"]):

@@ -40,6 +40,28 @@ class PublicOnlyHTTPSConnectionPool(HTTPSConnectionPool):
     ConnectionCls = PublicOnlyHTTPSConnection
 
 
+# how far blocked_cause looks behind a transport error; the real chain is
+# three exceptions long (requests wraps urllib3, which wraps the refusal)
+_CAUSE_CHAIN_LIMIT = 16
+
+
+def blocked_cause(error: BaseException | None) -> BlockedRequestError | None:
+    """
+    Finds the policy refusal behind a transport error. The connection
+    classes above refuse non-public peers by raising BlockedRequestError
+    from inside the transport, which wraps it (as an aborted connection)
+    before it comes back out; without unwrapping, such a refusal would be
+    indistinguishable from an ordinary network failure.
+    :param error: the exception raised by the HTTP session
+    :return: the BlockedRequestError in its cause/context chain, or None
+    """
+    for _ in range(_CAUSE_CHAIN_LIMIT):
+        if error is None or isinstance(error, BlockedRequestError):
+            return error
+        error = error.__cause__ or error.__context__
+    return None
+
+
 GUARDED_POOL_CLASSES = {
     "http": PublicOnlyHTTPConnectionPool,
     "https": PublicOnlyHTTPSConnectionPool,

@@ -21,22 +21,49 @@ from noisy.security import redact_url
 from noisy.stats import format_stats
 
 
-def resolve_version() -> str:
+def _runs_from_installed_distribution() -> bool:
     """
-    Returns the version of noisy from existing project metadata. A source
-    checkout wins: when a pyproject.toml for the "noisy" project sits next
-    to this package, its version describes the code actually running, even
-    if a different noisy version is installed. Otherwise the installed
-    package's metadata is used, and "unknown" when neither can be read.
+    Tells whether this very file was put in place by installing the "noisy"
+    distribution (a regular wheel installation), going by the files the
+    installation recorded. It is not for a source checkout, nor for an
+    editable installation (whose record does not cover the package's code),
+    nor when the only metadata found is build output without an
+    installation record (an egg-info directory left in a source tree).
     """
     try:
-        pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
-        with pyproject.open("rb") as handle:
-            project = tomllib.load(handle)["project"]
-        if project["name"] == "noisy":
-            return str(project["version"])
-    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
-        pass
+        distribution = importlib.metadata.distribution("noisy")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    if distribution.read_text("RECORD") is None:
+        return False
+    this_file = Path(__file__).resolve()
+    return any(Path(str(file.locate())).resolve() == this_file for file in distribution.files or ())
+
+
+def resolve_version() -> str:
+    """
+    Returns the version of noisy from existing project metadata.
+
+    For an installed copy the installed package's metadata is authoritative:
+    a pyproject.toml that merely happens to sit next to the installation
+    directory says nothing about the code in it, whatever project it names.
+
+    Otherwise a source checkout wins: when a pyproject.toml for the "noisy"
+    project sits next to this package, its version describes the code
+    actually running, even if a different noisy version is installed (and
+    for an editable installation, whose metadata goes stale when the
+    checkout moves on). Failing that, the installed package's metadata is
+    used, and "unknown" when neither can be read.
+    """
+    if not _runs_from_installed_distribution():
+        try:
+            pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+            with pyproject.open("rb") as handle:
+                project = tomllib.load(handle)["project"]
+            if project["name"] == "noisy":
+                return str(project["version"])
+        except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
+            pass
     try:
         return importlib.metadata.version("noisy")
     except importlib.metadata.PackageNotFoundError:
@@ -213,6 +240,11 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(EXIT_ERROR) from error
         except json.JSONDecodeError as error:
             logging.error("the config file %s is not valid JSON: %s", args.config, error)
+            raise SystemExit(EXIT_ERROR) from error
+        except UnicodeDecodeError as error:
+            logging.error(
+                "the config file %s is not UTF-8 encoded: %s at byte %d", args.config, error.reason, error.start
+            )
             raise SystemExit(EXIT_ERROR) from error
         except ValueError as error:
             logging.error("%s", error)
