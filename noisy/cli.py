@@ -5,6 +5,7 @@ handling and the main() entry point."""
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import importlib.metadata
 import json
 import logging
@@ -15,10 +16,13 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
-from noisy.constants import EXIT_ERROR
+from noisy.constants import EXIT_ERROR, LOG_FILE_BACKUP_COUNT, LOG_FILE_MAX_BYTES
 from noisy.crawler import Crawler
+from noisy.logs import LOG_FORMATS, LoggingSession, configure_logging, get_logger
 from noisy.security import redact_url
 from noisy.stats import format_stats
+
+log = get_logger(__name__)
 
 
 def _runs_from_installed_distribution() -> bool:
@@ -94,9 +98,22 @@ def _log_level(text: str) -> str:
     return name
 
 
+def _log_file(text: str) -> str:
+    """argparse type for --log-file: something that can be the path of a
+    file. Whether it can be written to shows when it is opened."""
+    if not text.strip() or "\x00" in text:
+        raise argparse.ArgumentTypeError(f"invalid file path: {text!r}")
+    return text
+
+
+# the rotation of --log-file, in words, for --help and --dry-run
+_LOG_FILE_ROTATION = f"rotated at {LOG_FILE_MAX_BYTES // (1024 * 1024)} MiB, {LOG_FILE_BACKUP_COUNT} rotated files kept"
+
 _CLI_DESCRIPTION = """\
 Generate random HTTP/DNS traffic noise by crawling the public web, starting
-from the root URLs of the configuration file."""
+from the root URLs of the configuration file. The log goes to standard error;
+standard output only carries what a command prints (--version,
+--validate-config, --dry-run, --stats)."""
 
 _CLI_EPILOG = """\
 examples:
@@ -107,6 +124,9 @@ examples:
   noisy --config config.json --dry-run           show what would run; no network activity
   noisy --config config.json -q --timeout 3600   an hour of noise, warnings and errors only
   noisy --config config.json -v                  detailed debug logging
+  noisy --config config.json --log-format json   one JSON object per log record
+  noisy --config config.json --log-file noisy.log
+                                                 also log to a size-rotated file
 
 exit codes:
   0  clean run (timeout reached, or stopped by Ctrl-C / SIGTERM)
@@ -154,6 +174,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "-q", "--quiet", action="store_true", help="suppress non-essential output (warnings and errors only)"
     )
     verbosity.add_argument("-v", "--verbose", action="store_true", help="enable detailed debug logging")
+    parser.add_argument(
+        "--log-format",
+        metavar="FORMAT",
+        type=str.lower,
+        choices=LOG_FORMATS,
+        default="text",
+        help="log format: text (one readable line per record) or json (one JSON object per line) (default: text)",
+    )
+    parser.add_argument(
+        "--log-file",
+        metavar="FILE",
+        type=_log_file,
+        default=None,
+        help=f"also write the log to this file ({_LOG_FILE_ROTATION})",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--validate-config",
@@ -217,9 +252,32 @@ def _format_effective_config(config: dict[str, Any], args: argparse.Namespace) -
         f"sleep per request: {config['min_sleep']} to {config['max_sleep']} seconds",
         f"timeout:           {timeout_text}",
         f"log level:         {logging.getLevelName(_resolve_log_level(args)).lower()}",
+        f"log format:        {args.log_format}",
+        f"log file:          {f'{args.log_file} ({_LOG_FILE_ROTATION})' if args.log_file else 'none (stderr only)'}",
         "security:          public destinations only, robots.txt honored, TLS verification on",
     ]
     return "\n".join(lines)
+
+
+def _start_logging(args: argparse.Namespace) -> LoggingSession:
+    """Sets up logging as the command line asks for it. A log file that
+    cannot be opened ends the run like a configuration file that cannot be
+    read does: with an error record on stderr and exit code 1."""
+    level = _resolve_log_level(args)
+    try:
+        return configure_logging(level, args.log_format, args.log_file)
+    except OSError as error:
+        reason = error.strerror or str(error)
+        with configure_logging(level, args.log_format):
+            log.error(
+                "logging.file_unavailable",
+                "could not open the log file %s: %s",
+                args.log_file,
+                reason,
+                path=args.log_file,
+                reason=reason,
+            )
+        raise SystemExit(EXIT_ERROR) from error
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -227,8 +285,28 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     _check_argument_conflicts(parser, args)
 
-    logging.basicConfig(level=_resolve_log_level(args))
+    session = _start_logging(args)
+    try:
+        _run(args)
+    except Exception as error:
+        # the last resort: an error nobody expected is reported like every
+        # other record, on one redacted line in the format of the log, not
+        # as a bare traceback in the middle of it
+        log.critical(
+            "app.crashed",
+            "Unexpected error, exiting: %s",
+            type(error).__name__,
+            exc_info=True,
+            error=type(error).__name__,
+        )
+        if not session.installed:
+            raise  # the logging belongs to a host application, and so does its error handling
+        raise SystemExit(EXIT_ERROR) from error
+    finally:
+        session.close()
 
+
+def _run(args: argparse.Namespace) -> None:
     crawler = Crawler()
     try:
         try:
@@ -236,18 +314,39 @@ def main(argv: list[str] | None = None) -> None:
             if args.timeout is not None:
                 crawler.set_option("timeout", args.timeout)
         except OSError as error:
-            logging.error("could not read the config file %s: %s", args.config, error.strerror or error)
+            reason = error.strerror or str(error)
+            log.error(
+                "config.unreadable",
+                "could not read the config file %s: %s",
+                args.config,
+                reason,
+                path=args.config,
+                reason=reason,
+            )
             raise SystemExit(EXIT_ERROR) from error
         except json.JSONDecodeError as error:
-            logging.error("the config file %s is not valid JSON: %s", args.config, error)
+            log.error(
+                "config.invalid",
+                "the config file %s is not valid JSON: %s",
+                args.config,
+                error,
+                path=args.config,
+                reason=str(error),
+            )
             raise SystemExit(EXIT_ERROR) from error
         except UnicodeDecodeError as error:
-            logging.error(
-                "the config file %s is not UTF-8 encoded: %s at byte %d", args.config, error.reason, error.start
+            reason = f"{error.reason} at byte {error.start}"
+            log.error(
+                "config.invalid",
+                "the config file %s is not UTF-8 encoded: %s",
+                args.config,
+                reason,
+                path=args.config,
+                reason=reason,
             )
             raise SystemExit(EXIT_ERROR) from error
         except ValueError as error:
-            logging.error("%s", error)
+            log.error("config.invalid", "%s", error, path=args.config, reason=str(error))
             raise SystemExit(EXIT_ERROR) from error
 
         if args.validate_config:
@@ -258,16 +357,50 @@ def main(argv: list[str] | None = None) -> None:
             return
 
         signal.signal(signal.SIGTERM, handle_stop_signal)
+        config = crawler._config
+        version = resolve_version()
         started = time.monotonic()
+        # how the crawl ended: "timeout" (the only way crawl() returns),
+        # "interrupted" (Ctrl-C or SIGTERM) or "error"
+        outcome = "error"
         try:
+            # inside the block, so that a signal that arrives while this
+            # record is being written still ends the run cleanly
+            log.info(
+                "app.started",
+                "noisy %s started, root URLs: %d",
+                version,
+                len(config["root_urls"]),
+                version=version,
+                config=args.config,
+                root_urls=len(config["root_urls"]),
+                max_depth=config["max_depth"],
+                min_sleep=config["min_sleep"],
+                max_sleep=config["max_sleep"],
+                timeout_seconds=None if config["timeout"] is False else config["timeout"],
+            )
             crawler.crawl()
+            outcome = "timeout"
         except KeyboardInterrupt:
-            logging.info("Interrupted, shutting down")
+            outcome = "interrupted"
+            log.info("app.interrupted", "Interrupted, shutting down")
         except ValueError as error:
-            logging.error("%s", error)
+            log.error("config.invalid", "%s", error, path=args.config, reason=str(error))
             raise SystemExit(EXIT_ERROR) from error
         finally:
+            elapsed = time.monotonic() - started
             if args.stats:
-                print(format_stats(crawler.stats, time.monotonic() - started))
+                print(format_stats(crawler.stats, elapsed))
+            log.info(
+                "app.stopped",
+                "Stopped after %.1f seconds (%s): %d requests sent, %d pages fetched",
+                elapsed,
+                outcome,
+                crawler.stats.requests_sent,
+                crawler.stats.successful_pages,
+                reason=outcome,
+                elapsed_seconds=round(elapsed, 3),
+                **dataclasses.asdict(crawler.stats),
+            )
     finally:
         crawler.close()

@@ -49,8 +49,9 @@ COPY config.json ./config.json
 RUN addgroup -S -g 65532 noisy && adduser -S -H -u 65532 -G noisy noisy
 USER 65532:65532
 
-# The app logs to stdout and writes nothing, so the container works with
-# --read-only and no writable mounts. SIGTERM is handled by the app itself
-# (clean shutdown), so no init shim is needed.
+# The app logs to stderr and writes nothing (unless --log-file is used, which
+# needs a writable mount), so the container works with --read-only and no
+# writable mounts. SIGTERM is handled by the app itself (clean shutdown), so
+# no init shim is needed.
 ENTRYPOINT ["noisy"]
 CMD ["--config", "/app/config.json"]

@@ -50,28 +50,36 @@ python -m noisy --config config.json     # equivalent
 ```
 $ noisy --help
 usage: noisy [-h] [--version] --config FILE [--timeout SECONDS] [--log LEVEL]
-             [-q | -v] [--validate-config | --dry-run] [--stats]
+             [-q | -v] [--log-format FORMAT] [--log-file FILE]
+             [--validate-config | --dry-run] [--stats]
 
 Generate random HTTP/DNS traffic noise by crawling the public web, starting
-from the root URLs of the configuration file.
+from the root URLs of the configuration file. The log goes to standard error;
+standard output only carries what a command prints (--version,
+--validate-config, --dry-run, --stats).
 
 options:
-  -h, --help         show this help message and exit
-  --version          show program's version number and exit
-  --config FILE      path to the JSON configuration file
-  --timeout SECONDS  stop crawling after this many seconds (overrides the
-                     config file's timeout)
-  --log LEVEL        logging level: debug, info, warning, error, critical
-                     (default: info)
-  -q, --quiet        suppress non-essential output (warnings and errors only)
-  -v, --verbose      enable detailed debug logging
-  --validate-config  validate the configuration and exit; no network activity
-                     (not even DNS lookups)
-  --dry-run          show the effective configuration (sensitive values
-                     redacted) and exit; no network activity
-  --stats            print final run statistics when the crawl ends (elapsed
-                     time, requests sent, page successes, failures and blocked
-                     URLs, redirects, robots.txt fetches)
+  -h, --help           show this help message and exit
+  --version            show program's version number and exit
+  --config FILE        path to the JSON configuration file
+  --timeout SECONDS    stop crawling after this many seconds (overrides the
+                       config file's timeout)
+  --log LEVEL          logging level: debug, info, warning, error, critical
+                       (default: info)
+  -q, --quiet          suppress non-essential output (warnings and errors
+                       only)
+  -v, --verbose        enable detailed debug logging
+  --log-format FORMAT  log format: text (one readable line per record) or json
+                       (one JSON object per line) (default: text)
+  --log-file FILE      also write the log to this file (rotated at 10 MiB, 5
+                       rotated files kept)
+  --validate-config    validate the configuration and exit; no network
+                       activity (not even DNS lookups)
+  --dry-run            show the effective configuration (sensitive values
+                       redacted) and exit; no network activity
+  --stats              print final run statistics when the crawl ends (elapsed
+                       time, requests sent, page successes, failures and
+                       blocked URLs, redirects, robots.txt fetches)
 ```
 
 Only `--config` is required. Practical examples:
@@ -95,6 +103,12 @@ noisy --config config.json -q --timeout 3600
 
 # detailed debug logging (equivalent to --log debug)
 noisy --config config.json -v
+
+# structured logs: one JSON object per record on stderr
+noisy --config config.json --log-format json
+
+# also keep the log in a file that rotates itself (10 MiB per file, 5 old files kept)
+noisy --config config.json --log-file noisy.log
 ```
 
 `--validate-config` and `--dry-run` never perform DNS lookups or HTTP requests. `--stats` output looks like this:
@@ -129,6 +143,104 @@ What exactly each counter measures:
 | 2    | command-line usage error (unknown/conflicting arguments, invalid argument values) |
 
 Conflicting options are rejected with exit code 2: `-q` with `-v`, `--log` with `-q`/`-v`, `--validate-config` with `--dry-run`, and `--stats` with either of the no-network modes.
+
+### Logging
+
+Noisy logs to **standard error**, one record per line. **Standard output** is never used for logging: it only carries what a command prints (`--version`, `--help`, the verdict of `--validate-config`, the report of `--dry-run`, the `--stats` block), so the two can be redirected separately:
+
+```
+noisy --config config.json --stats 2>noisy.log          # statistics on the terminal, the log in a file
+noisy --config config.json --log-format json 2>&1 >/dev/null | jq -r 'select(.event == "page.visit") | .url'
+```
+
+How much is logged is decided by `--log LEVEL`, `-q/--quiet` (warnings and errors only) and `-v/--verbose` (debug), as before; the two options below decide how and where.
+
+#### `--log-format text` (the default)
+
+```
+$ noisy --config config.json --timeout 300
+2026-01-31T09:15:42.118Z INFO noisy.cli app.started: noisy 1.0.0 started, root URLs: 11
+2026-01-31T09:15:42.871Z INFO noisy.crawler page.visit: Visiting https://en.wikipedia.org/wiki/Main_Page
+2026-01-31T09:15:47.309Z INFO noisy.crawler page.visit: Visiting https://en.wikipedia.org/wiki/Portal:Current_events
+2026-01-31T09:15:52.640Z WARNING noisy.crawler root.failed: Error connecting to root url: https://example.invalid/
+2026-01-31T09:16:03.002Z INFO noisy.crawler rate_limit.backoff: Rate limited (429) on https://example.com/search?<redacted>, backing off for 10.0s
+2026-01-31T09:20:42.120Z INFO noisy.crawler crawl.timeout: Timeout has exceeded, exiting
+2026-01-31T09:20:42.121Z INFO noisy.cli app.stopped: Stopped after 300.0 seconds (timeout): 842 requests sent, 729 pages fetched
+```
+
+Each line is `TIMESTAMP LEVEL LOGGER EVENT: MESSAGE`. Records of libraries (the HTTP stack at `--verbose`, for example) have no event: `2026-01-31T09:15:42.866Z DEBUG urllib3.connectionpool: https://en.wikipedia.org:443 "GET /wiki/Main_Page HTTP/1.1" 200 None`. A record is always a single line: characters that are not printable (line breaks, terminal escape sequences, …) are percent-encoded. The one exception is a traceback, whose lines follow their record indented by four spaces, so no line of it can pass for a record.
+
+#### `--log-format json`
+
+```
+$ noisy --config config.json --timeout 300 --log-format json
+{"timestamp":"2026-01-31T09:15:42.118Z","level":"INFO","logger":"noisy.cli","event":"app.started","message":"noisy 1.0.0 started, root URLs: 11","version":"1.0.0","config":"config.json","root_urls":11,"max_depth":25,"min_sleep":3,"max_sleep":6,"timeout_seconds":300}
+{"timestamp":"2026-01-31T09:15:42.871Z","level":"INFO","logger":"noisy.crawler","event":"page.visit","message":"Visiting https://en.wikipedia.org/wiki/Main_Page","url":"https://en.wikipedia.org/wiki/Main_Page","depth":0}
+{"timestamp":"2026-01-31T09:15:52.640Z","level":"WARNING","logger":"noisy.crawler","event":"root.failed","message":"Error connecting to root url: https://example.invalid/","url":"https://example.invalid/","error":"ConnectionError"}
+{"timestamp":"2026-01-31T09:20:42.121Z","level":"INFO","logger":"noisy.cli","event":"app.stopped","message":"Stopped after 300.0 seconds (timeout): 842 requests sent, 729 pages fetched","reason":"timeout","elapsed_seconds":300.003,"requests_sent":842,"pages_attempted":761,"successful_pages":729,"failed_pages":20,"blocked_pages":12,"redirects_followed":38,"robots_fetches":43}
+```
+
+Every line is one complete JSON object ([JSON Lines](https://jsonlines.org/)) in plain ASCII: line breaks, control characters and everything outside ASCII are escaped inside the strings, so a record can never span lines, and `NaN`/`Infinity`, which JSON does not have, are never written. The keys `timestamp`, `level`, `logger`, `event` and `message` are always present, in this order; the fields of the event follow, and a record with a traceback ends with `exception` (the traceback as one string). `message` is the same sentence the text format shows; the fields repeat its variable parts for programs.
+
+In both formats:
+
+- **Timestamps** are ISO 8601 in UTC with millisecond precision (`2026-01-31T09:15:42.118Z`), whatever the time zone of the machine is.
+- **Levels** are the standard names. `DEBUG`: details of a normal run (links found, a link given up on, the HTTP stack). `INFO`: what the crawler does (start, each page visit, a rate-limit pause, stop). `WARNING`: something was skipped but the run goes on (a root URL failed or was refused, unknown configuration keys). `ERROR`: the run cannot start or continue (configuration, log file); exit code 1. `CRITICAL`: an unexpected internal error; exit code 1.
+- **Usage errors** (exit code 2) are printed by the argument parser before logging starts, as plain text on stderr, like `--help` on stdout.
+
+#### Events
+
+`event` says what happened, as a stable name (`component.what_happened`) to filter and alert on; the message wording may change, the event names and fields are meant to stay.
+
+| Event | Level | Fields | Meaning |
+|-------|-------|--------|---------|
+| `app.started` | INFO | `version`, `config`, `root_urls` (count), `max_depth`, `min_sleep`, `max_sleep`, `timeout_seconds` (`null`: none) | the crawl is about to start |
+| `app.interrupted` | INFO | | Ctrl-C or `SIGTERM` was received |
+| `app.stopped` | INFO | `reason` (`timeout`, `interrupted`, `error`), `elapsed_seconds`, and the `--stats` counters: `requests_sent`, `pages_attempted`, `successful_pages`, `failed_pages`, `blocked_pages`, `redirects_followed`, `robots_fetches` | the crawl is over; always the last record of a crawl |
+| `app.crashed` | CRITICAL | `error`, `exception` | an unexpected internal error (a bug), with its traceback |
+| `config.unreadable` | ERROR | `path`, `reason` | the configuration file could not be read |
+| `config.invalid` | ERROR | `path`, `reason` | the configuration is not valid JSON, not UTF-8, or fails validation |
+| `config.unknown_keys` | WARNING | `keys` | configuration keys Noisy does not know were ignored |
+| `logging.file_unavailable` | ERROR | `path`, `reason` | the `--log-file` could not be opened |
+| `logging.write_failed` | ERROR | `destination`, `error` | a log record could not be written (reported once per destination) |
+| `crawl.timeout` | INFO | `timeout_seconds` | the configured timeout was reached |
+| `crawl.dead_end` | DEBUG | `depth` | no links left to follow from this root URL |
+| `crawl.max_depth_reached` | DEBUG | `depth` | `max_depth` pages were visited from this root URL |
+| `root.links_found` | DEBUG | `url`, `links` (count) | a root URL was fetched |
+| `root.refused` | WARNING | `url`, `error`, `reason` | a root URL was refused by a security policy |
+| `root.failed` | WARNING | `url`, `error`, `status` (HTTP errors only) | a root URL could not be fetched |
+| `page.visit` | INFO | `url`, `depth` | a discovered link is being visited |
+| `page.failed` | DEBUG | `url`, `error`, `status` (HTTP errors only), `reason` (refusals only) | a link failed or was refused, and is given up on |
+| `response.truncated` | DEBUG | `url`, `limit_bytes` | a response body was cut off at the size limit |
+| `rate_limit.backoff` | INFO | `url`, `delay_seconds`, `retry_after_seconds` | an HTTP 429 answer is being honored |
+| `rate_limit.roots_cooling_down` | DEBUG | | every root URL is in a rate-limit cooldown |
+| `log` | any | | a record of a library (the HTTP stack, Python warnings): it has no event of its own |
+
+`error` is the kind of error (`ConnectionError`, `HTTPError`, `BlockedRequestError`, …), not its text: error messages of the HTTP library quote URLs as they are.
+
+#### `--log-file FILE`
+
+The log is written to `FILE` *in addition to* stderr, in the same format and at the same level. The file is appended to, and rotates itself by size: before it would grow past 10 MiB it is renamed to `FILE.1` (the former `FILE.1` to `FILE.2`, and so on) and a new file is started. The 5 most recent rotated files are kept and older ones are deleted, so a log never takes more than about 60 MiB of disk space, however long Noisy runs. A record is never split between two files.
+
+```
+noisy --config config.json --log-format json --log-file /var/log/noisy/noisy.log -q
+```
+
+The file is opened at startup in every mode, so a path that cannot be written to is reported at once (exit code 1) instead of in the middle of a run; if writing fails later (a full disk, a removed directory), that is reported once on stderr and the crawl goes on. One log file belongs to one process: several Noisy processes (or containers) writing to the same file would rotate it under each other, so give each its own.
+
+#### Redaction
+
+Nothing sensitive is written to either destination, in either format. Noisy's own records only ever contain redacted URLs — credentials, the query string and the fragment are removed (`https://example.com/search?<redacted>`). On top of that, everything that reaches the log is redacted once more on its way out, whichever logger it came from — the HTTP library, any other dependency, Python warnings, tracebacks:
+
+- URLs anywhere in a message lose their credentials, query string and fragment;
+- query strings without a URL around them, such as the request lines of the HTTP stack (`"GET /page?<redacted> HTTP/1.1"`), are removed;
+- the value of anything named like a secret — `password`, `token`, `api_key`, `secret`, `signature`, `session_id`, … — written as `name=value` or `name: value`, the `Authorization` and `Cookie` headers, and bearer tokens are replaced by `<redacted>`; a structured field with such a name is replaced whatever it holds.
+
+Redaction errs on the side of removing too much: a question mark in an ordinary sentence costs the word behind it.
+
+#### Using Noisy as a library
+
+`noisy.Crawler` logs to the standard `logging` loggers `noisy.crawler` and `noisy.config`, and sets nothing up: attach your own handlers, or call `noisy.logs.configure_logging(logging.INFO)` for the setup described above (close the session it returns when you are done). Each record carries its event and fields (`noisy.logs.event_of(record)`, `noisy.logs.fields_of(record)`), and `noisy.logs.JsonFormatter` / `TextFormatter` can be used on any handler. `noisy.main()` leaves a root logger that already has handlers alone, as `logging.basicConfig` does.
 
 ### Reliability behavior
 
@@ -176,27 +288,37 @@ Intentional behavior changes of the crawler-correctness fixes (link extraction, 
 - **`--version`.** For an installed copy the installed package's metadata is authoritative; a `pyproject.toml` that happens to sit next to the installation directory is no longer consulted. Source checkouts and editable installations still report the version of their own `pyproject.toml`.
 - **Logs.** Non-printable characters in logged URLs are percent-encoded; a root URL refused by a policy is reported as `Root URL refused: <reason>` instead of `Error connecting to root url`; reaching `max_depth` is no longer reported as a dead end.
 
+### Logging changes
+
+Intentional behavior changes of the structured logging. The options `--log`, `-q/--quiet` and `-v/--verbose`, the exit codes, what is printed on standard output and the wording of the existing messages are unchanged, and the log still goes to standard error.
+
+- **The text format has a timestamp, and names its source.** A line that used to read `INFO:root:Visiting https://…` now reads `2026-01-31T09:15:42.871Z INFO noisy.crawler page.visit: Visiting https://…`. Anything that parses the old lines needs adjusting — or, better, `--log-format json`.
+- **Noisy logs under its own name.** Records come from the loggers `noisy.cli`, `noisy.crawler` and `noisy.config` instead of the root logger, and using `noisy.Crawler` as a library no longer configures the root logger as a side effect of its first warning.
+- **A crawl is framed by two new records**, `app.started` and `app.stopped` (INFO); the latter carries the run statistics as fields, with or without `--stats`.
+- **An unexpected internal error is a log record**, not a bare traceback: one `app.crashed` record (CRITICAL) with the redacted traceback, in the format of the log. The exit code is 1, as it was.
+- **Redaction covers every logger.** It used to be applied to Noisy's own URLs and to the request lines of the HTTP library; it now applies to everything that is written, tracebacks included, and also removes credentials, tokens and cookies that are not part of a query string.
+- **Python warnings are part of the log** (logger `py.warnings`, WARNING) instead of being printed around it.
+
 ###  Output
 ```
 $ docker run -it noisy --config config.json --log debug
-DEBUG:urllib3.connectionpool:Starting new HTTPS connection (1): wikipedia.org:443
-DEBUG:urllib3.connectionpool:https://wikipedia.org:443 "GET / HTTP/1.1" 301 None
-DEBUG:urllib3.connectionpool:Starting new HTTPS connection (1): www.wikipedia.org:443
-DEBUG:urllib3.connectionpool:https://www.wikipedia.org:443 "GET / HTTP/1.1" 200 None
-DEBUG:root:found 320 links
-INFO:root:Visiting https://en.wikipedia.org/wiki/Main_Page
-DEBUG:urllib3.connectionpool:Starting new HTTPS connection (1): en.wikipedia.org:443
-DEBUG:urllib3.connectionpool:https://en.wikipedia.org:443 "GET /wiki/Main_Page HTTP/1.1" 200 None
-INFO:root:Visiting https://en.wikipedia.org/wiki/Portal:Current_events
-DEBUG:urllib3.connectionpool:Starting new HTTPS connection (1): en.wikipedia.org:443
-DEBUG:urllib3.connectionpool:https://en.wikipedia.org:443 "GET /wiki/Portal:Current_events HTTP/1.1" 200 None
-DEBUG:root:Hit a dead end, moving to the next root URL
-DEBUG:urllib3.connectionpool:Starting new HTTPS connection (1): www.reddit.com:443
-DEBUG:urllib3.connectionpool:https://www.reddit.com:443 "GET / HTTP/1.1" 200 None
-DEBUG:root:found 237 links
-INFO:root:Visiting https://www.reddit.com/user/Saditon
-DEBUG:urllib3.connectionpool:Starting new HTTPS connection (1): www.reddit.com:443
-DEBUG:urllib3.connectionpool:https://www.reddit.com:443 "GET /user/Saditon HTTP/1.1" 200 None
+2026-01-31T09:15:42.118Z INFO noisy.cli app.started: noisy 1.0.0 started, root URLs: 11
+2026-01-31T09:15:42.121Z DEBUG urllib3.connectionpool: Starting new HTTPS connection (1): wikipedia.org:443
+2026-01-31T09:15:42.530Z DEBUG urllib3.connectionpool: https://wikipedia.org:443 "GET / HTTP/1.1" 301 None
+2026-01-31T09:15:42.534Z DEBUG urllib3.connectionpool: Starting new HTTPS connection (1): www.wikipedia.org:443
+2026-01-31T09:15:42.866Z DEBUG urllib3.connectionpool: https://www.wikipedia.org:443 "GET / HTTP/1.1" 200 None
+2026-01-31T09:15:42.870Z DEBUG noisy.crawler root.links_found: found 320 links
+2026-01-31T09:15:42.871Z INFO noisy.crawler page.visit: Visiting https://en.wikipedia.org/wiki/Main_Page
+2026-01-31T09:15:42.873Z DEBUG urllib3.connectionpool: Starting new HTTPS connection (1): en.wikipedia.org:443
+2026-01-31T09:15:43.204Z DEBUG urllib3.connectionpool: https://en.wikipedia.org:443 "GET /wiki/Main_Page HTTP/1.1" 200 None
+2026-01-31T09:15:47.309Z INFO noisy.crawler page.visit: Visiting https://en.wikipedia.org/wiki/Portal:Current_events
+2026-01-31T09:15:47.512Z DEBUG urllib3.connectionpool: https://en.wikipedia.org:443 "GET /wiki/Portal:Current_events HTTP/1.1" 200 None
+2026-01-31T09:15:51.730Z DEBUG noisy.crawler crawl.dead_end: Hit a dead end, moving to the next root URL
+2026-01-31T09:15:51.733Z DEBUG urllib3.connectionpool: Starting new HTTPS connection (1): www.reddit.com:443
+2026-01-31T09:15:52.120Z DEBUG urllib3.connectionpool: https://www.reddit.com:443 "GET / HTTP/1.1" 200 None
+2026-01-31T09:15:52.124Z DEBUG noisy.crawler root.links_found: found 237 links
+2026-01-31T09:15:52.125Z INFO noisy.crawler page.visit: Visiting https://www.reddit.com/user/Saditon
+2026-01-31T09:15:52.498Z DEBUG urllib3.connectionpool: https://www.reddit.com:443 "GET /user/Saditon HTTP/1.1" 200 None
 ...
 ```
 
@@ -236,7 +358,30 @@ docker run -d --rm \
   noisy
 ```
 
-`docker stop` sends `SIGTERM`, which Noisy handles for a clean shutdown.
+`docker stop` sends `SIGTERM`, which Noisy handles for a clean shutdown: the last record of the log is `app.stopped` with the reason `interrupted`, and the exit code is 0.
+
+### Logs in a container
+
+The log goes to the container's standard error, which is what `docker logs` and every logging driver collect, and needs nothing writable. For a log collector, switch to one JSON object per line, and let Docker bound what it keeps:
+
+```
+docker run -d --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --log-opt max-size=10m --log-opt max-file=5 \
+  noisy --config /app/config.json --log-format json
+
+docker logs -f <container> 2>&1 | jq -r '[.timestamp, .level, .event, .message] | @tsv'
+```
+
+`--log-file` works in a container too, but the root filesystem stays read-only and the process is not root: mount a directory the container's user can write to, and point the log file there. With a bind mount, run as the owner of the host directory:
+
+```
+mkdir -p logs
+docker run -d --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --user "$(id -u):$(id -g)" -v "$PWD/logs:/logs" \
+  noisy --config /app/config.json --log-format json --log-file /logs/noisy.log
+```
+
+Without such a mount Noisy does not start: `could not open the log file /logs/noisy.log: No such file or directory`, exit code 1. When several containers run (`--scale`), give each its own log file or use the logging driver instead: a rotating file cannot be shared between processes.
 
 ### Custom configuration
 
@@ -277,9 +422,9 @@ Add `--platform linux/arm/v7` (Pi 2/Zero 2) or `linux/arm/v6` (Pi 1/Zero) as nee
 ### Troubleshooting
 
 - **`exec format error`** — the image was built for a different CPU architecture; rebuild with the right `--platform` (or let Docker pick the native one).
-- **No output** — logs go to stdout; use `docker logs -f <container>`. Python output is unbuffered in the image, so output appears immediately.
+- **No output** — the log goes to standard error, which `docker logs -f <container>` shows together with standard output. Python output is unbuffered in the image, so output appears immediately. With `-q` only warnings and errors are logged.
 - **Config errors at startup** — invalid configurations fail fast with an actionable message and exit code 1; check `docker logs`. Remember that root URLs pointing at localhost/private addresses are rejected by design (see [SECURITY.md](SECURITY.md)).
-- **Read-only filesystem errors** — the app itself writes nothing; if you add tooling that needs scratch space, add `--tmpfs /tmp`.
+- **Read-only filesystem errors** — the app itself writes nothing unless `--log-file` is used, which needs a writable mount (see *Logs in a container*); if you add tooling that needs scratch space, add `--tmpfs /tmp`.
 - **Old Raspberry Pi (ARMv6/v7)** — builds use the same `Dockerfile` via `--platform`; 32-bit builds are not exercised in CI, so report issues if you hit any.
 
 ## Architecture
@@ -290,20 +435,21 @@ Noisy is a small Python package with one-way dependencies (no module imports a m
 noisy/
 ├── __init__.py      public API re-exports: Crawler, CrawlStats, BlockedRequestError, main, EXIT_*
 ├── __main__.py      `python -m noisy`
-├── cli.py           argument parsing, logging setup, --version/--validate-config/--dry-run/--stats, main()
+├── cli.py           argument parsing, logging options, --version/--validate-config/--dry-run/--stats, main()
 ├── crawler.py       the Crawler: guarded request path, redirects, rate-limit cooldowns, link filtering, crawl loop
 ├── links.py         HTML link extraction: the href of <a>/<area> elements, via the standard library's HTML parser
 ├── robots.py        robots.txt verdicts: bounded, TTL-expiring per-origin cache fed by the crawler's request path
 ├── http_client.py   hardened requests session and connection classes that refuse non-public peers
 ├── config.py        configuration validation and normalization (the config itself stays a plain JSON dict), blacklist matching
-├── security.py      stateless policy primitives: public-address checks, URL structure checks, log redaction and sanitizing
+├── logs.py          structured logging: event loggers, text/JSON formats, redaction of everything written, stderr and rotating file handlers
+├── security.py      stateless policy primitives: public-address checks, URL structure checks, redaction of URLs and free text
 ├── stats.py         CrawlStats counters and their --stats rendering
 ├── exceptions.py    BlockedRequestError, CrawlerTimedOut
 └── constants.py     tunable limits, defaults and CLI exit codes
 noisy.py             backward-compatible launcher for `python noisy.py` (not part of the installed package)
 ```
 
-Layering, top to bottom: `cli` drives `crawler`; `crawler` composes `robots`, `http_client`, `config` and `links`; the first three rest on `security`; and `links`, `stats`, `exceptions` and `constants` are leaf modules. The security controls live in two places by design: `security`/`http_client` enforce the transport-level policy (every connection's peer must be a public address, even after redirects or DNS changes), while `crawler` enforces the per-URL policy (scheme, credentials, blacklist, allowlist, robots.txt, cooldowns) before any connection is attempted.
+Layering, top to bottom: `cli` drives `crawler`; `crawler` composes `robots`, `http_client`, `config` and `links`; the first three rest on `security`; `logs` is what `cli`, `crawler` and `config` log through, and rests on `security` for redaction; and `links`, `stats`, `exceptions` and `constants` are leaf modules. The security controls live in two places by design: `security`/`http_client` enforce the transport-level policy (every connection's peer must be a public address, even after redirects or DNS changes), while `crawler` enforces the per-URL policy (scheme, credentials, blacklist, allowlist, robots.txt, cooldowns) before any connection is attempted.
 
 ## Development
 

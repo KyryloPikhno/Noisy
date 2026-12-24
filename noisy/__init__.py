@@ -4,7 +4,7 @@ Created by Itay Hury (https://github.com/1tayH/noisy).
 Licensed under the GNU GPLv3 License, see the LICENSE file for details.
 
 This package re-exports the public API; the implementation lives in the
-submodules (crawler, security, http_client, robots, config, stats, cli).
+submodules (crawler, security, http_client, robots, config, logs, stats, cli).
 """
 
 from __future__ import annotations

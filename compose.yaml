@@ -13,5 +13,6 @@ services:
     # To use your own configuration, mount it read-only over the default:
     # volumes:
     #   - ./config.json:/app/config.json:ro
-    # Extra CLI arguments go here, e.g.:
-    # command: ["--config", "/app/config.json", "--log", "debug"]
+    # Extra CLI arguments go here, e.g. one JSON object per log record on
+    # stderr, for a log collector (`docker compose logs` shows it):
+    # command: ["--config", "/app/config.json", "--log-format", "json"]

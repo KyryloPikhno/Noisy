@@ -48,6 +48,12 @@ ROBOTS_CACHE_MAX = 512
 # for up to 24 hours.
 ROBOTS_CACHE_TTL = 24 * 60 * 60  # seconds
 STREAM_CHUNK_SIZE = 64 * 1024
+# --log-file rotation: the file is rotated before it grows past this size,
+# and this many rotated files are kept (the oldest is deleted), so a log
+# never takes much more than (LOG_FILE_BACKUP_COUNT + 1) * LOG_FILE_MAX_BYTES
+# of disk space.
+LOG_FILE_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB
+LOG_FILE_BACKUP_COUNT = 5
 
 ALLOWED_SCHEMES = ("http", "https")
 

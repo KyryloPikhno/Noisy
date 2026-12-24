@@ -201,19 +201,121 @@ def redact_url(url: str) -> str:
     return printable(f"{parsed.scheme}://{netloc}{parsed.path}{suffix}")
 
 
-class RedactQueryLogFilter(logging.Filter):
-    """Redacts query strings in log records of the HTTP transport library,
-    whose DEBUG request lines would otherwise echo tokens or session
-    identifiers from visited URLs."""
+REDACTED = "<redacted>"
 
-    _QUERY = re.compile(r"\?\S+")
+# Punctuation that closes a sentence or a quotation rather than belonging to
+# the URL or query string in front of it. "]" is left out: it closes an IPv6
+# literal far more often than a remark in brackets.
+_TRAILING_PUNCTUATION = ".,:;!)}'\""
+# Everything between "://" and the next whitespace: the rest of a URL that is
+# quoted somewhere in running text.
+_URL_REMAINDER = re.compile(r"://\S+")
+# What is left of a well-formed authority once its credentials are gone: a
+# host name or a bracketed IPv6 literal, and possibly a numeric port.
+_HOST_AND_PORT = re.compile(r"(?:\[[^\[\]]*\]|[^:\[\]]*)(?::[0-9]*)?")
+# A query string wherever it shows up, absolute URL or not: the HTTP stack
+# logs request lines such as "GET /page?token=... HTTP/1.1".
+_QUERY_STRING = re.compile(r"\?\S+")
+# Names whose value is a secret by convention. They are matched at the end of
+# a longer name too ("access_token", "client_secret", "csrftoken").
+_SECRET_NAMES = (
+    r"pass(?:word|wd|phrase)|pwd|secret(?:[_-]?key)?|token|api[_-]?key|access[_-]?key|private[_-]?key"
+    r"|session[_-]?id|signature|credentials?"
+)
+_SECRET_HEADERS = r"(?:proxy-)?authorization|(?:set-)?cookie"
+# name=value and name: value pairs, also as they appear in a dict or in JSON
+# ('token': 'abc'). A value in quotes is taken whole, a bare one up to the
+# next separator.
+_SECRET_ASSIGNMENT = re.compile(
+    rf"""((?:{_SECRET_NAMES})["']?\s*[:=]\s*)("[^"]*"|'[^']*'|["']?[^\s,;&"']+)""", re.IGNORECASE
+)
+# Credential-bearing HTTP headers: a bare value runs to the end of its line,
+# since it is made of several words ("Bearer abc", "a=1; b=2").
+_SECRET_HEADER = re.compile(rf"""((?:{_SECRET_HEADERS})["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\r\n]+)""", re.IGNORECASE)
+_BEARER_TOKEN = re.compile(r"\b(bearer\s+)[a-z0-9._~+/-]{8,}=*", re.IGNORECASE)
+_SENSITIVE_NAME = re.compile(rf"{_SECRET_NAMES}|{_SECRET_HEADERS}", re.IGNORECASE)
+
+
+def _redact_url_remainder(match: re.Match[str]) -> str:
+    """Redacts what follows "://" in a URL found in text, the way redact_url
+    treats a whole URL: credentials and fragment dropped, query replaced."""
+    remainder = match.group(0)[3:]
+    url = remainder.rstrip(_TRAILING_PUNCTUATION)
+    trailing = remainder[len(url) :]
+    url, has_query, _query = url.partition("#")[0].partition("?")
+    authority, slash, path = url.partition("/")
+    host = authority.rpartition("@")[2]
+    if _HOST_AND_PORT.fullmatch(host) is None:
+        # not an authority: most likely credentials with an unescaped "/",
+        # "?" or "#" in them, which would otherwise be taken for the path
+        return f"://{REDACTED}{trailing}"
+    return f"://{host}{slash}{path}{'?' + REDACTED if has_query else ''}{trailing}"
+
+
+def _redact_query(match: re.Match[str]) -> str:
+    query = match.group(0)
+    secret = query.rstrip(_TRAILING_PUNCTUATION)
+    if len(secret) < 2:
+        return query  # a question mark followed by punctuation only: prose
+    return f"?{REDACTED}{query[len(secret) :]}"
+
+
+def _redact_value(match: re.Match[str]) -> str:
+    """Replaces the value of a name/value pair. The quotes around a value
+    are kept, so that whatever follows the pair reads the same afterwards
+    (and redacting the result again changes nothing)."""
+    name, value = match.groups()
+    quote = value[0] if len(value) > 1 and value[0] in "\"'" and value[0] == value[-1] else ""
+    return f"{name}{quote}{REDACTED}{quote}"
+
+
+def redact_text(text: str) -> str:
+    """
+    Returns a form of free text that is safe to log, for text whose content
+    is not under the application's control: a log message of a library, an
+    exception, a traceback. What is removed:
+
+    - from every URL, what redact_url removes: the credentials, the query
+      string and the fragment (a URL whose authority makes no sense once
+      the credentials are gone is removed altogether);
+    - every other query string ("?..." up to the next whitespace), which is
+      how the HTTP stack logs the path of a request;
+    - the value of anything named like a secret (password, token, api_key,
+      secret, signature, ...), written as name=value or name: value;
+    - the value of the Authorization and Cookie headers, and bearer tokens.
+
+    Redacting too much is accepted, redacting too little is not: a question
+    mark in ordinary prose costs the word behind it. Text that was redacted
+    already is returned unchanged, and the cost is linear in the length of
+    the text, whatever it contains.
+    """
+    text = _URL_REMAINDER.sub(_redact_url_remainder, text)
+    text = _QUERY_STRING.sub(_redact_query, text)
+    text = _SECRET_HEADER.sub(_redact_value, text)
+    text = _SECRET_ASSIGNMENT.sub(_redact_value, text)
+    return _BEARER_TOKEN.sub(rf"\g<1>{REDACTED}", text)
+
+
+def is_sensitive_name(name: str) -> bool:
+    """Tells whether a name (of a structured log field, for example) is one
+    whose value is a secret by convention: password, token, cookie, ..."""
+    return _SENSITIVE_NAME.search(name) is not None
+
+
+class RedactQueryLogFilter(logging.Filter):
+    """Redacts the log records of the HTTP transport library at their
+    source: its DEBUG request lines would otherwise echo tokens or session
+    identifiers from visited URLs to every handler, including those of an
+    application that uses the crawler as a library. The command line
+    interface redacts once more at its own handlers (see noisy.logs), which
+    covers every other logger as well."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             message = record.getMessage()
         except Exception:  # never break logging over a malformed record
             return True
-        redacted = self._QUERY.sub("?<redacted>", message)
+        redacted = redact_text(message)
         if redacted != message:
             record.msg = redacted
             record.args = None
@@ -225,14 +327,15 @@ TRANSPORT_LOGGER_NAMES = (
     "urllib3.connection",
     "urllib3.connectionpool",
     "urllib3.poolmanager",
+    "urllib3.response",
     "urllib3.util.retry",
 )
 
 
 def install_transport_log_redaction() -> None:
-    """Attaches the query-redaction filter to the transport library's
-    loggers. Logger filters do not apply to child loggers, so each known
-    urllib3 logger gets its own; installing twice adds nothing."""
+    """Attaches the redaction filter to the transport library's loggers.
+    Logger filters do not apply to child loggers, so each known urllib3
+    logger gets its own; installing twice adds nothing."""
     for name in TRANSPORT_LOGGER_NAMES:
         logger = logging.getLogger(name)
         if not any(isinstance(existing, RedactQueryLogFilter) for existing in logger.filters):

@@ -75,6 +75,25 @@ jobs:
         run: |
           noisy --help
           python -c "import noisy; noisy.Crawler()"
+      - name: CLI smoke test (structured logging)
+        run: |
+          # an error is one JSON record on stderr, and nothing on stdout
+          if noisy --config /nonexistent.json --log-format json 2>/tmp/log.jsonl >/tmp/out.txt; then
+            echo "noisy accepted a missing config file" >&2
+            exit 1
+          fi
+          test ! -s /tmp/out.txt
+          python - <<'PYEOF'
+          import json
+
+          (record,) = [json.loads(line) for line in open("/tmp/log.jsonl")]
+          assert record["level"] == "ERROR" and record["event"] == "config.unreadable", record
+          PYEOF
+          # a log file that cannot be opened is refused at startup
+          if noisy --config config.json --validate-config --log-file /nonexistent/noisy.log; then
+            echo "noisy accepted an unwritable log file" >&2
+            exit 1
+          fi
       - name: CLI smoke test against a local HTTP server
         run: |
           cat > /tmp/smoke-config.json <<'EOF'
@@ -181,9 +200,30 @@ jobs:
             exit 1
           fi
 
-          # SIGTERM (docker stop) shuts the crawler down cleanly
-          CID=$(docker run -d --read-only --network none noisy:ci --config /app/config.json)
+          # SIGTERM (docker stop) shuts the crawler down cleanly, and the
+          # JSON log on stderr is complete: every line parses, and the last
+          # record says why the run ended
+          CID=$(docker run -d --read-only --network none noisy:ci --config /app/config.json --log-format json)
           sleep 5
           docker stop -t 15 "$CID"
           test "$(docker inspect -f '{{.State.ExitCode}}' "$CID")" = "0"
+          docker logs "$CID" 2>&1 | python3 -c '
+          import json, sys
+          records = [json.loads(line) for line in sys.stdin]
+          assert records[0]["event"] == "app.started", records[0]
+          assert records[-1]["event"] == "app.stopped" and records[-1]["reason"] == "interrupted", records[-1]
+          '
           docker rm "$CID"
+
+          # --log-file: refused without a writable mount (read-only root
+          # filesystem), written to a mounted directory otherwise
+          if docker run --rm --read-only --network none noisy:ci \
+            --config /app/config.json --timeout 1 --log-file /logs/noisy.log; then
+            echo "noisy started with a log file it cannot write" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/noisy-logs
+          timeout 90 docker run --rm --read-only --network none \
+            --user "$(id -u):$(id -g)" -v /tmp/noisy-logs:/logs \
+            noisy:ci --config /app/config.json --timeout 1 --log-file /logs/noisy.log
+          grep -q "app.stopped" /tmp/noisy-logs/noisy.log

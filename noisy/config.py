@@ -6,12 +6,12 @@ interface); this module only checks and normalizes it.
 
 from __future__ import annotations
 
-import logging
 import re
 from collections.abc import Iterable
 from typing import Any, NoReturn
 
 from noisy.constants import MAX_SLEEP_SECONDS
+from noisy.logs import get_logger
 from noisy.security import (
     is_ip_literal,
     is_public_address,
@@ -19,6 +19,8 @@ from noisy.security import (
     parse_checked_url,
     redact_url,
 )
+
+log = get_logger(__name__)
 
 REQUIRED_CONFIG_KEYS = ("root_urls", "user_agents", "max_depth", "min_sleep", "max_sleep", "timeout")
 KNOWN_CONFIG_KEYS = frozenset((*REQUIRED_CONFIG_KEYS, "blacklisted_urls", "allowed_domains"))
@@ -92,7 +94,12 @@ def validate_config(config: dict[str, Any], *, allow_non_public_destinations: bo
             fail(f'"{key}" is required')
     unknown_keys = sorted(set(config) - KNOWN_CONFIG_KEYS)
     if unknown_keys:
-        logging.warning("Unknown configuration keys are ignored: %s", ", ".join(unknown_keys))
+        log.warning(
+            "config.unknown_keys",
+            "Unknown configuration keys are ignored: %s",
+            ", ".join(unknown_keys),
+            keys=unknown_keys,
+        )
 
     def check_string_list(key: str, values: Any, *, allow_empty: bool) -> None:
         if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
