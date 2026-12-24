@@ -11,6 +11,7 @@ from __future__ import annotations
 import gzip
 import random
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from unittest import mock
@@ -30,6 +31,7 @@ class LocalSite:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 site.requests.append((self.path, dict(self.headers)))
+                time.sleep(site.delays.get(self.path, 0))
                 location = site.redirects.get(self.path)
                 if location is not None:
                     self.send_response(302)
@@ -51,6 +53,8 @@ class LocalSite:
         self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.responses: dict[str, tuple[int, dict[str, str], bytes]] = {}
         self.redirects: dict[str, str] = {}
+        # seconds to wait before answering a path, for timeout tests
+        self.delays: dict[str, float] = {}
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
     def add_page(self, path: str, body: str | bytes, status: int = 200, headers: dict[str, str] | None = None) -> None:
@@ -158,7 +162,7 @@ class TestCrawlAgainstLocalServer:
         crawler = make_crawler(site)
         run_crawl(crawler)
 
-        assert any("/dead-end" in url for url in crawler._config["blacklisted_urls"])
+        assert any("/dead-end" in url for url in crawler._dead_links)
 
     def test_missing_pages_do_not_crash_the_crawler(self, site: LocalSite):
         # both targets return a 404 page without links
@@ -168,7 +172,7 @@ class TestCrawlAgainstLocalServer:
         run_crawl(crawler)
 
         assert any("/gone" in path for path in site.requested_paths)
-        assert any("/gone" in url for url in crawler._config["blacklisted_urls"])
+        assert any("/gone" in url for url in crawler._dead_links)
 
     def test_unreachable_links_are_blacklisted(self, site: LocalSite):
         # 127.0.0.1:1 is reserved (tcpmux) and refuses connections in practice
@@ -177,7 +181,7 @@ class TestCrawlAgainstLocalServer:
         crawler = make_crawler(site)
         run_crawl(crawler)
 
-        assert any(url.startswith("http://127.0.0.1:1/") for url in crawler._config["blacklisted_urls"])
+        assert any(url.startswith("http://127.0.0.1:1/") for url in crawler._dead_links)
 
     def test_crawl_survives_unreachable_root_until_timeout(self, site: LocalSite):
         site.add_hub_pages()
@@ -228,7 +232,7 @@ class TestReliabilityRegressions:
         run_crawl(crawler)
 
         assert any("/limited" in path for path in site.requested_paths)
-        assert any("/limited" in url for url in crawler._config["blacklisted_urls"])
+        assert any("/limited" in url for url in crawler._dead_links)
 
     def test_redirected_root_resolves_relative_links_against_final_url(self, site: LocalSite):
         # regression test: relative links used to be resolved against the
@@ -257,7 +261,7 @@ class TestReliabilityRegressions:
         run_crawl(crawler)
 
         assert any("/huge" in path for path in site.requested_paths)
-        assert any("/huge" in url for url in crawler._config["blacklisted_urls"])
+        assert any("/huge" in url for url in crawler._dead_links)
 
     def test_size_limit_applies_to_decompressed_gzip_content(self, site: LocalSite, monkeypatch: pytest.MonkeyPatch):
         # regression test: the cap must count decoded bytes, so a small
@@ -274,7 +278,7 @@ class TestReliabilityRegressions:
 
         # the links sit past the decoded cap, so the page reads as link-less
         assert any("/gz" in path for path in site.requested_paths)
-        assert any("/gz" in url for url in crawler._config["blacklisted_urls"])
+        assert any("/gz" in url for url in crawler._dead_links)
 
 
 class TestCrawlStatistics:

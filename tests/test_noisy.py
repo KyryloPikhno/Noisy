@@ -160,7 +160,9 @@ class RemoveAndBlacklistTests(unittest.TestCase):
         crawler._links = ["https://a.example", "https://b.example"]
         crawler._remove_and_blacklist("https://a.example")
         self.assertEqual(crawler._links, ["https://b.example"])
-        self.assertIn("https://a.example", config["blacklisted_urls"])
+        self.assertIn("https://a.example", crawler._dead_links)
+        # the link is given up on exactly; the configured patterns are left alone
+        self.assertEqual(config["blacklisted_urls"], ["https://blocked.example"])
 
 
 class TimeoutTests(unittest.TestCase):
@@ -267,7 +269,7 @@ class CrawlTests(unittest.TestCase):
         ):
             crawler._browse_from_links()
         self.assertEqual(crawler._links, [])
-        self.assertIn("https://dead.example/page", crawler._config["blacklisted_urls"])
+        self.assertIn("https://dead.example/page", crawler._dead_links)
 
     def test_crawl_logs_warning_on_root_url_error(self):
         crawler = noisy.Crawler()

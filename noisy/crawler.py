@@ -3,34 +3,38 @@ link extraction, rate-limit cooldowns and the crawl loop."""
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
 import logging
 import random
-import re
 import time
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import ParseResult, urljoin, urlparse
+from urllib.parse import ParseResult, urljoin, urlparse, urlsplit, urlunsplit
 
 import requests
 from urllib3.exceptions import LocationParseError
 
 from noisy import exceptions
-from noisy.config import host_matches_domains, validate_config
+from noisy.config import host_matches_domains, url_matches_blacklist, validate_config
 from noisy.constants import (
     COOLDOWN_MAX_ENTRIES,
+    DEAD_LINKS_MAX,
     DEFAULT_SCHEME_PORTS,
     MAX_REDIRECTS,
     MAX_RESPONSE_SIZE,
+    MAX_URL_LENGTH,
     MIN_FAILURE_PAUSE,
     RATE_LIMIT_BACKOFF_CAP,
     RATE_LIMIT_COOLDOWN_CAP,
+    RATE_LIMIT_DEFAULT_BACKOFF,
     REQUEST_TIMEOUT,
     STREAM_CHUNK_SIZE,
 )
 from noisy.exceptions import BlockedRequestError
-from noisy.http_client import build_session
+from noisy.http_client import blocked_cause, build_session
+from noisy.links import extract_hrefs
 from noisy.robots import RobotsCache
 from noisy.security import (
     ensure_public_destination,
@@ -38,6 +42,7 @@ from noisy.security import (
     is_public_address,
     is_reserved_loopback_name,
     parse_checked_url,
+    printable,
     redact_url,
 )
 from noisy.stats import CrawlStats
@@ -59,6 +64,12 @@ class Crawler:
         """
         self._config: dict[str, Any] = {}
         self._links: list[str] = []
+        # links given up on at run time (unresponsive, refused, or leading
+        # nowhere), remembered so they are not picked again: exact URLs in
+        # the order they died, bounded by DEAD_LINKS_MAX. They are kept
+        # apart from the configured "blacklisted_urls", whose entries match
+        # as substrings: a dead "https://site/" must not disable its site.
+        self._dead_links: dict[str, None] = {}
         self._start_time: float | None = None
         self.stats = CrawlStats()
         self._allow_non_public_destinations = allow_non_public_destinations
@@ -82,7 +93,9 @@ class Crawler:
         honored with a bounded Retry-After pause before raising. This applies
         to root URLs and discovered links alike. Each call counts as one
         attempted page in the crawl statistics, ending as blocked (refused
-        by a security policy), failed (any other error) or successful.
+        by a security policy), failed (any other error) or successful; only
+        an attempt cut short by the global timeout or an interruption is
+        left without an outcome.
         :param url: the url to visit
         :return: the response Requests object, with its (possibly truncated)
                  body already read and the connection released
@@ -93,7 +106,7 @@ class Crawler:
         except BlockedRequestError:
             self.stats.blocked_pages += 1
             raise
-        except (requests.exceptions.RequestException, LocationParseError, ValueError):
+        except (requests.exceptions.RequestException, LocationParseError, ValueError, MemoryError):
             self.stats.failed_pages += 1
             raise
         self.stats.successful_pages += 1
@@ -103,15 +116,16 @@ class Crawler:
         """
         Performs a GET request, following redirects manually so that every
         hop is re-validated against the security policies before a
-        connection to it is attempted. Counts every request actually sent
-        and every redirect hop followed in the crawl statistics (robots.txt
-        fetches included); page outcomes are counted by _request.
+        connection to it is attempted. Every request issued on the way, and
+        every redirect hop whose request was issued, is counted in the crawl
+        statistics by _send (robots.txt fetches included); page outcomes are
+        counted by _request.
         :param url: the URL to fetch
         :param check_robots: whether to honor robots.txt (disabled only for
                              fetching robots.txt itself)
         :return: the final response, body read and capped
         """
-        redirects_followed = 0
+        hops = 0
         while True:
             if self._is_origin_cooling_down(url):
                 # one check for every fetch path — root URLs, discovered
@@ -120,23 +134,23 @@ class Crawler:
                 raise BlockedRequestError(
                     f"request to {redact_url(url)} refused: its origin asked to be left alone (Retry-After)"
                 )
-            self._ensure_url_allowed(url, check_robots=check_robots)
-            random_user_agent = random.choice(self._config["user_agents"])
-            headers = {"user-agent": random_user_agent}
-            response = self._session.get(
-                url, headers=headers, timeout=REQUEST_TIMEOUT, stream=True, allow_redirects=False
-            )
-            self.stats.requests_sent += 1
+            # The robots.txt lookup of a host is not a page visit, so the
+            # blacklist does not apply to it: a pattern such as ".txt" would
+            # otherwise make every robots.txt "unreachable" and thereby
+            # disallow every page of every host. Wherever a server redirects
+            # the lookup is an ordinary URL again, blacklist included.
+            self._ensure_url_allowed(url, check_robots=check_robots, check_blacklist=check_robots or hops > 0)
+            response = self._send(url, redirected=hops > 0)
             try:
                 if response.is_redirect or response.is_permanent_redirect:
-                    redirects_followed += 1
-                    if redirects_followed > MAX_REDIRECTS:
+                    hops += 1
+                    if hops > MAX_REDIRECTS:
                         raise requests.exceptions.TooManyRedirects(
                             f"gave up after {MAX_REDIRECTS} redirects fetching {redact_url(url)}"
                         )
-                    self.stats.redirects_followed += 1
-                    # the next hop is validated at the top of the loop
-                    url = urljoin(url, response.headers["location"])
+                    # the next hop is validated at the top of the loop, and
+                    # counted as followed once its request is issued
+                    url = self._redirect_target(url, response)
                     continue
                 if response.status_code == 429:
                     self._backoff_on_rate_limit(response)
@@ -145,6 +159,67 @@ class Crawler:
                 return response
             finally:
                 response.close()
+
+    def _send(self, url: str, *, redirected: bool) -> requests.Response:
+        """
+        Issues one GET request with a random user agent and counts it. A
+        request counts as sent from the moment it is handed to the network,
+        whether or not an answer ever comes back: timeouts, resets, failed
+        connections and interrupted requests are all included. A redirect
+        hop counts as followed at that same moment, which is why a redirect
+        to a refused destination is never counted.
+        Two kinds of failure mean that nothing was handed to the network,
+        and are counted as neither sent nor followed: a URL the HTTP stack
+        cannot address (a host name it cannot encode, for example), and a
+        connection stopped by the transport's own address guard (the last
+        line of defense against DNS rebinding), which is raised as the
+        policy refusal it is. Every other error counts as sent, including
+        the ValueErrors `requests` raises on an answer it received but
+        cannot make sense of (a malformed redirect target or header).
+        :param url: the already validated URL to request
+        :param redirected: whether this request follows a redirect
+        :return: the response, headers received and body not yet read
+        """
+        issued = True
+        try:
+            return self._session.get(
+                url,
+                headers={"user-agent": random.choice(self._config["user_agents"])},
+                timeout=REQUEST_TIMEOUT,
+                stream=True,
+                allow_redirects=False,
+            )
+        except (requests.exceptions.InvalidURL, LocationParseError):
+            # how requests and urllib3 report a URL they cannot address;
+            # both give up before contacting anyone
+            issued = False
+            raise
+        except requests.exceptions.RequestException as error:
+            refusal = blocked_cause(error)
+            if refusal is None:
+                raise
+            issued = False
+            raise BlockedRequestError(str(refusal)) from error
+        finally:
+            if issued:
+                self.stats.requests_sent += 1
+                if redirected:
+                    self.stats.redirects_followed += 1
+
+    @staticmethod
+    def _redirect_target(url: str, response: requests.Response) -> str:
+        """
+        Resolves the Location header of a redirect against the URL that
+        answered. Header bytes arrive decoded as ISO-8859-1, but a non-ASCII
+        redirect target is in practice sent as raw UTF-8; it is read as
+        such when it is valid UTF-8 (as browsers and `requests` itself do),
+        instead of being requested as mojibake.
+        """
+        location = response.headers["location"]
+        # anything that is not UTF-8 read as ISO-8859-1 is kept as received
+        with contextlib.suppress(UnicodeError):
+            location = location.encode("latin-1").decode("utf-8")
+        return urljoin(url, location)
 
     def _read_body_capped(self, response: requests.Response, url: str) -> None:
         """Reads the (streamed) response body, truncated at MAX_RESPONSE_SIZE
@@ -166,13 +241,18 @@ class Crawler:
         # requests offers no public way to attach an already-read body
         response._content = b"".join(chunks)[:MAX_RESPONSE_SIZE]
 
-    def _ensure_url_allowed(self, url: str, *, check_robots: bool = True) -> ParseResult:
+    def _ensure_url_allowed(self, url: str, *, check_robots: bool = True, check_blacklist: bool = True) -> ParseResult:
         """
         Enforces every per-URL security policy and returns the parse result:
         structural validity (scheme, credentials, hostname), the blacklist,
         the optional domain allowlist, the public-destination policy (every
         DNS answer must be a public address) and robots.txt.
         :param url: the URL about to be requested
+        :param check_robots: whether to honor robots.txt (disabled only for
+                             fetching robots.txt itself)
+        :param check_blacklist: whether the blacklist applies (disabled only
+                                for the robots.txt lookup of a host, never
+                                for a page or for a redirect target)
         :raises BlockedRequestError: when any policy refuses the URL
         """
         try:
@@ -180,7 +260,7 @@ class Crawler:
         except ValueError as error:
             raise BlockedRequestError(f"blocked request to {redact_url(url)}: {error}") from error
         host = parsed.hostname or ""
-        if self._is_blacklisted(url):
+        if check_blacklist and self._is_blacklisted(url):
             raise BlockedRequestError(f"blocked request to {redact_url(url)}: the URL is blacklisted")
         if not self._domain_is_allowed(host):
             raise BlockedRequestError(
@@ -225,20 +305,10 @@ class Crawler:
         (so a hostile header can never stall the crawler), and records a
         per-origin cooldown for the full requested duration, so root URLs of
         the rate-limited origin are not contacted again before it passes.
+        A missing or unusable header means RATE_LIMIT_DEFAULT_BACKOFF.
         :param response: the 429 response
         """
-        retry_after = response.headers.get("Retry-After", "")
-        try:
-            requested_delay = float(retry_after)
-        except ValueError:
-            try:
-                # Retry-After may also be an HTTP-date (RFC 9110)
-                retry_at = parsedate_to_datetime(retry_after)
-                requested_delay = (retry_at - datetime.datetime.now(datetime.UTC)).total_seconds()
-            except (ValueError, TypeError):
-                # missing or unparsable header
-                requested_delay = 1.0
-        requested_delay = max(0.0, requested_delay)
+        requested_delay = self._parse_retry_after(response.headers.get("Retry-After", ""))
         self._record_rate_limit_cooldown(response.url or "", requested_delay)
         delay = min(requested_delay, RATE_LIMIT_BACKOFF_CAP)
         remaining = self._remaining_time()
@@ -246,6 +316,36 @@ class Crawler:
             delay = min(delay, max(remaining, 0.0))
         logging.info("Rate limited (429) on %s, backing off for %.1fs", redact_url(response.url or ""), delay)
         time.sleep(delay)
+
+    @staticmethod
+    def _parse_retry_after(value: str) -> float:
+        """
+        Turns a Retry-After header value into a number of seconds to wait.
+        Both forms of RFC 9110 are understood: a number of seconds, and an
+        HTTP date (taken as GMT when it names no zone, as HTTP dates always
+        are). A date in the past means no wait. The result is never negative
+        and never NaN, but it may be huge or infinite: the callers cap it.
+        Anything unusable (missing, not a number, NaN, negative, an invalid
+        or overflowing date) yields RATE_LIMIT_DEFAULT_BACKOFF, so a server
+        can never turn its rate limit into "no pause at all" or into a crash.
+        :param value: the raw header value
+        :return: the requested delay in seconds, >= 0
+        """
+        try:
+            seconds = float(value)
+        except ValueError:
+            pass  # not a number: maybe an HTTP date
+        else:
+            # NaN compares false with everything and is refused with the negatives
+            return max(0.0, seconds) if seconds >= 0 else RATE_LIMIT_DEFAULT_BACKOFF
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=datetime.UTC)
+            return max(0.0, (retry_at - datetime.datetime.now(datetime.UTC)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            # OverflowError: a date field too large for the C integers behind datetime
+            return RATE_LIMIT_DEFAULT_BACKOFF
 
     @staticmethod
     def _origin_key(url: str) -> tuple[str, str, int | None] | None:
@@ -317,28 +417,22 @@ class Crawler:
         """
         Normalizes links extracted from the DOM by making them all absolute, so
         we can request them, for example, turns a "/images" link extracted from https://imgur.com
-        to "https://imgur.com/images"
+        to "https://imgur.com/images". Links are resolved the way a browser
+        resolves them: relative paths against the page, "//host/path?query"
+        with the scheme of the page, "?query" against the page itself. The
+        fragment is dropped: it never reaches a server, so "/page#a" and
+        "/page#b" are the same resource.
         :param link: link found in the DOM
         :param root_url: the URL the DOM was loaded from
-        :return: absolute link
+        :return: absolute link, or None when the link cannot be parsed
         """
         try:
-            parsed_url = urlparse(link)
+            absolute = urljoin(root_url, link)
+            return urlunsplit(urlsplit(absolute)._replace(fragment=""))
         except ValueError:
-            # urlparse can get confused about urls with the ']'
-            # character and thinks it must be a malformed IPv6 URL
+            # urllib refuses some malformed links outright, for example one
+            # with an unbalanced "[", which it takes for a broken IPv6 literal
             return None
-        parsed_root_url = urlparse(root_url)
-
-        # '//' means keep the current protocol used to access this URL
-        if link.startswith("//"):
-            return f"{parsed_root_url.scheme}://{parsed_url.netloc}{parsed_url.path}"
-
-        # possibly a relative path
-        if not parsed_url.scheme:
-            return urljoin(root_url, link)
-
-        return link
 
     @staticmethod
     def _is_valid_url(url: str) -> bool:
@@ -358,24 +452,28 @@ class Crawler:
 
     def _is_blacklisted(self, url: str) -> bool:
         """
-        Checks is a URL is blacklisted
+        Checks is a URL is blacklisted, that is, whether one of the
+        configured "blacklisted_urls" patterns occurs in it (see
+        noisy.config.url_matches_blacklist). Links given up on at run time
+        are not patterns: _should_accept_url matches those exactly.
         :param url: full URL
         :return: boolean indicating whether a URL is blacklisted or not
         """
-        return any(blacklisted_url in url for blacklisted_url in self._config["blacklisted_urls"])
+        return url_matches_blacklist(url, self._config["blacklisted_urls"])
 
     def _should_accept_url(self, url: str | None) -> bool:
         """
         Filters a URL on everything that can be decided without touching the
-        network: structural validity, the blacklist, the optional domain
-        allowlist, and (for IP-literal hosts) the public-address policy.
-        DNS-dependent checks happen again at request time.
+        network: length, structural validity, the links already given up
+        on, the blacklist, the optional domain allowlist, and (for
+        IP-literal hosts) the public-address policy. DNS-dependent checks
+        happen again at request time.
         :param url: full url to be checked
         :return: boolean of whether or not the url should be accepted and potentially visited
         """
-        if not url or not self._is_valid_url(url):
+        if not url or len(url) > MAX_URL_LENGTH or not self._is_valid_url(url):
             return False
-        if self._is_blacklisted(url):
+        if url in self._dead_links or self._is_blacklisted(url):
             return False
         host = urlparse(url).hostname or ""
         if not self._domain_is_allowed(host):
@@ -391,10 +489,12 @@ class Crawler:
     def _extract_urls(self, body: bytes | str, root_url: str) -> list[str]:
         """
         gathers links to be visited in the future from a web page's body.
-        does it by finding "href" attributes in the DOM
+        does it by finding the "href" attributes of the hyperlinks (<a> and
+        <area> elements) in the DOM, see noisy.links.extract_hrefs
         :param body: the HTML body to extract links from
         :param root_url: the root URL of the given body
-        :return: list of extracted links
+        :return: list of extracted links: absolute, acceptable, without
+                 duplicates, in document order
         """
         if isinstance(body, bytes):
             try:
@@ -404,19 +504,23 @@ class Crawler:
                 # so a page with a legacy encoding can't fail the crawl
                 body = body.decode("latin-1")
 
-        pattern = r"href=[\"'](?!#)(.*?)[\"'].*?"  # ignore links starting with #, no point in re-visiting the same page
-        urls = re.findall(pattern, body)
-
-        normalize_urls = (self._normalize_link(url, root_url) for url in urls)
-        return [url for url in normalize_urls if url is not None and self._should_accept_url(url)]
+        # a page commonly links to the same URL several times, and spells it
+        # in several ways: one resource is one link
+        candidates = dict.fromkeys(self._normalize_link(href, root_url) for href in extract_hrefs(body))
+        return [url for url in candidates if url is not None and self._should_accept_url(url)]
 
     def _remove_and_blacklist(self, link: str) -> None:
         """
         Removes a link from our current links list
-        and blacklists it so we don't visit it in the future
+        and blacklists it so we don't visit it in the future. Only this
+        exact URL is given up on (the configuration's "blacklisted_urls" is
+        left alone), and no more than DEAD_LINKS_MAX links are remembered:
+        the oldest is forgotten first.
         :param link: link to remove and blacklist
         """
-        self._config["blacklisted_urls"].append(link)
+        self._dead_links[link] = None
+        if len(self._dead_links) > DEAD_LINKS_MAX:
+            del self._dead_links[next(iter(self._dead_links))]
         self._links.remove(link)
 
     def _sleep_between_requests(self, minimum: float = 0.0) -> None:
@@ -481,16 +585,21 @@ class Crawler:
 
             depth += 1
 
-        logging.debug("Hit a dead end, moving to the next root URL")
+        if self._links:
+            logging.debug("Reached the maximum depth, moving to the next root URL")
+        else:
+            logging.debug("Hit a dead end, moving to the next root URL")
 
     def load_config_file(self, file_path: str) -> None:
         """
         Loads and decodes a JSON config file, validates it, and sets the
-        config of the crawler instance to the loaded one
+        config of the crawler instance to the loaded one. The file is read
+        as UTF-8 (the encoding of JSON, with or without a byte order mark)
+        whatever the locale of the machine is.
         :param file_path: path of the config file
         :return:
         """
-        with open(file_path) as config_file:
+        with open(file_path, encoding="utf-8-sig") as config_file:
             config = json.load(config_file)
             self.set_config(config)
 
@@ -585,6 +694,12 @@ class Crawler:
 
             except self.CrawlerTimedOut:
                 break
+
+            except BlockedRequestError as refusal:
+                # a policy refusal is not a connection problem: say which
+                # policy refused what (the message carries redacted URLs only)
+                logging.warning("Root URL refused: %s", printable(str(refusal)))
+                self._sleep_between_requests(minimum=MIN_FAILURE_PAUSE)
 
             except requests.exceptions.RequestException:
                 logging.warning("Error connecting to root url: %s", redact_url(url))

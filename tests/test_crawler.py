@@ -82,7 +82,7 @@ class TestBrowseFromLinks:
         ):
             crawler._browse_from_links()
         assert crawler._links == []
-        assert "https://a.example/only" in crawler._config["blacklisted_urls"]
+        assert "https://a.example/only" in crawler._dead_links
 
     def test_returns_immediately_when_no_links(self):
         crawler = make_crawler()

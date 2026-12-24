@@ -64,6 +64,24 @@ crawling to those domains and their subdomains. Matching is on label
 boundaries: `evil-example.com` and `example.com.evil.net` do **not** match
 `example.com`. When set, every root URL must match it.
 
+### Blacklist
+
+`blacklisted_urls` entries are plain substrings: a URL is refused when an
+entry occurs anywhere in it. Scheme and host are compared
+case-insensitively, since they are case-insensitive (`https://BIT.LY/x` is
+refused by `bit.ly`); paths and query strings are compared as written. The
+blacklist applies to root URLs, extracted links and every redirect target.
+An empty entry is rejected when the configuration is loaded, because it
+would match every URL.
+
+The blacklist is an operator convenience, not a security boundary; see the
+known limitations below.
+
+Links the crawler gives up on at run time (unresponsive, refused, dead ends)
+are a separate, bounded memory of exact URLs. They are never added to
+`blacklisted_urls`, so a dead link cannot disable other URLs that merely
+contain it.
+
 ### robots.txt
 
 Noisy honors `robots.txt` (as user-agent `*`) for every request. The rules
@@ -76,6 +94,13 @@ successfully fetched rules (and missing-file verdicts) are cached per host
 for at most 24 hours, the RFC 9309 cache cap, so long runs pick up
 robots.txt changes.
 
+The `robots.txt` lookup itself is subject to every policy on this page
+except the blacklist: an entry such as `.txt` would otherwise turn every
+lookup into a failure and thereby disallow every page of every host. This
+does not let a blacklisted host be contacted — the lookup is only made for a
+host one of whose pages has already passed the blacklist — and a redirect of
+the lookup is checked against the blacklist like any other URL.
+
 ### Conservative request behavior
 
 Crawling is strictly sequential (one request at a time), paced by the
@@ -83,15 +108,24 @@ configured sleeps. Every failure — a failed root, a dead or refused link —
 pauses at least one second before the next attempt, so bursts of rapid-fire
 requests cannot happen even when a page is full of broken links. HTTP 429
 `Retry-After` is honored for root URLs and discovered links alike: the
-in-place pause is bounded (10 seconds), a rate-limited link is blacklisted,
+in-place pause is bounded (10 seconds), a rate-limited link is not retried,
 and a rate-limited origin is left alone — root URLs, discovered links and
 redirects alike — for the full `Retry-After` duration (capped at 1 hour,
 and only ever extended by further 429s, never shortened) without affecting
-other origins.
+other origins. The header is untrusted input: a value that is not a number
+or a valid date, `NaN`, or negative gets a default pause and cooldown of one
+second (a server cannot turn its rate limit into "no pause"), an infinite or
+oversized one is capped, and no value can crash the crawler.
 Furthermore,
 redirect chains are capped at 5 hops, robots.txt is fetched at most once per
 host per 24 hours, response bodies are truncated at 5 MiB of decoded
-content, and every request carries a 5-second network timeout.
+content, and every request carries a 5-second network timeout. Pages are
+parsed with the standard library's HTML parser in a single pass whose cost
+is linear in the page size, including for deliberately malformed markup.
+Links longer than 8192 characters are not followed, and the memory of links
+that were given up on is bounded (10 000 entries, oldest forgotten first),
+so a hostile site cannot grow the crawler's memory or its log lines without
+limit.
 
 ### TLS
 
@@ -114,7 +148,10 @@ carry tokens or session identifiers) never appear in the log output, and
 error messages never echo credential-bearing configuration values. The HTTP
 transport library's own DEBUG request lines are redacted too, through a
 logging filter on the urllib3 loggers, so running with `--log debug` does not
-leak query strings either.
+leak query strings either. URLs come from pages Noisy does not control, so
+non-printable characters in logged URLs and refusal messages (terminal
+escape sequences, line breaks, bidirectional overrides) are percent-encoded:
+a hostile link can neither forge log lines nor drive the terminal.
 
 ### Stateless traffic
 
@@ -126,8 +163,13 @@ by a tracking cookie, matching the rotating user agents.
 
 The configuration is validated on load — types, ranges and required keys —
 with actionable error messages, so a typo cannot silently disable a
-protection. The public-destination policy cannot be switched off from the
-configuration file at all; the only escape hatch is a constructor argument
+protection. Values that would only fail later are refused as well: `NaN`,
+`Infinity` and numbers too large to sleep for, user agents that cannot be
+sent as an HTTP header (which also rules out header injection through a
+line break in a user agent), and empty blacklist entries. The file is read
+as UTF-8 regardless of the machine's locale. The public-destination policy
+cannot be switched off from the configuration file at all; the only escape
+hatch is a constructor argument
 (`Crawler(allow_non_public_destinations=True)`) that exists for the test
 suite's local HTTP server and is not reachable from the CLI.
 
@@ -147,6 +189,23 @@ suite's local HTTP server and is not reachable from the CLI.
   by an internal service.
 - **Ports are not restricted.** Noisy will connect to any port on a public
   address that a page links to.
+- **The blacklist is a substring match on the URL text.** It has false
+  positives (`bit.ly` also refuses `rabbit.ly`, `.iso` also refuses
+  `www.iso.org`) and it can be evaded by an equivalent spelling of a URL:
+  percent-encoding (`/%61dmin` for `/admin`), an explicit default port
+  (`bit.ly:443`), a trailing dot (`bit.ly.`) or a punycode/Unicode variant of
+  a host name. Only the letter case of scheme and host is normalized. To
+  confine the crawler, use `allowed_domains`, which matches parsed host
+  names on label boundaries.
+- **No overall deadline for a single request.** The 5-second network timeout
+  bounds each wait for data, not the whole request: a server that keeps
+  trickling bytes (headers or body) can hold one request open far longer,
+  during which the sequential crawler does nothing else and the global
+  timeout is not checked. The amount of data read is still capped.
+- **`<base href>` is not honored.** Relative links are resolved against the
+  URL the page was fetched from; on the rare page that sets another base URL
+  they resolve differently than in a browser (the result is still subject to
+  every policy above).
 - **Public does not mean safe.** The crawler still follows arbitrary links on
   the public web; blocked/allowed lists are the operator's responsibility.
 - **IDN/punycode domains** are matched as given; the allowlist does not

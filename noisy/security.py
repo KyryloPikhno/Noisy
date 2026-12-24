@@ -13,7 +13,7 @@ import ipaddress
 import logging
 import re
 import socket
-from urllib.parse import ParseResult, urlparse
+from urllib.parse import ParseResult, quote, urlparse
 
 import requests
 
@@ -166,11 +166,25 @@ def parse_checked_url(url: str) -> ParseResult:
     return parsed
 
 
+def printable(text: str) -> str:
+    """
+    Returns text that is safe to write to a log or a terminal: every
+    non-printable character (control characters such as ESC, CR and LF,
+    bidirectional overrides, lone surrogates, ...) is percent-encoded, so
+    text taken from a web page can neither forge log lines nor drive the
+    terminal with escape sequences. Printable text is returned unchanged.
+    """
+    if text.isprintable():
+        return text
+    return "".join(char if char.isprintable() else quote(char, safe="", errors="replace") for char in text)
+
+
 def redact_url(url: str) -> str:
     """
     Returns a form of the URL that is safe to log: credentials, the query
     string and the fragment are dropped, since they may carry tokens or
-    session identifiers.
+    session identifiers, and non-printable characters are percent-encoded
+    (see printable), since the URL may come from a hostile page.
     """
     try:
         parsed = urlparse(url)
@@ -184,7 +198,7 @@ def redact_url(url: str) -> str:
         host = f"[{host}]"
     netloc = host if port is None else f"{host}:{port}"
     suffix = "?<redacted>" if parsed.query else ""
-    return f"{parsed.scheme}://{netloc}{parsed.path}{suffix}"
+    return printable(f"{parsed.scheme}://{netloc}{parsed.path}{suffix}")
 
 
 class RedactQueryLogFilter(logging.Filter):
