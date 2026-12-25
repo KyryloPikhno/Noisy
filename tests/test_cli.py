@@ -120,7 +120,7 @@ class TestLogLevels:
             mock.patch.object(noisy.cli.logging, "basicConfig") as mock_basic_config,
         ):
             noisy.main()
-        mock_basic_config.assert_called_once_with(level=logging.DEBUG)
+        mock_basic_config.assert_called_once_with(level=logging.DEBUG, handlers=mock.ANY)
 
     def test_log_level_is_case_insensitive(self, config_file: Path):
         with (
@@ -128,7 +128,7 @@ class TestLogLevels:
             mock.patch.object(noisy.cli.logging, "basicConfig") as mock_basic_config,
         ):
             noisy.main(["--config", str(config_file), "--log", "WARNING"])
-        mock_basic_config.assert_called_once_with(level=logging.WARNING)
+        mock_basic_config.assert_called_once_with(level=logging.WARNING, handlers=mock.ANY)
 
     def test_default_log_level_is_info(self, config_file: Path):
         with (
@@ -136,7 +136,7 @@ class TestLogLevels:
             mock.patch.object(noisy.cli.logging, "basicConfig") as mock_basic_config,
         ):
             noisy.main(["--config", str(config_file)])
-        mock_basic_config.assert_called_once_with(level=logging.INFO)
+        mock_basic_config.assert_called_once_with(level=logging.INFO, handlers=mock.ANY)
 
     def test_quiet_raises_the_level_to_warning(self, config_file: Path):
         with (
@@ -144,7 +144,7 @@ class TestLogLevels:
             mock.patch.object(noisy.cli.logging, "basicConfig") as mock_basic_config,
         ):
             noisy.main(["--config", str(config_file), "--quiet"])
-        mock_basic_config.assert_called_once_with(level=logging.WARNING)
+        mock_basic_config.assert_called_once_with(level=logging.WARNING, handlers=mock.ANY)
 
     def test_verbose_lowers_the_level_to_debug(self, config_file: Path):
         with (
@@ -152,7 +152,7 @@ class TestLogLevels:
             mock.patch.object(noisy.cli.logging, "basicConfig") as mock_basic_config,
         ):
             noisy.main(["--config", str(config_file), "-v"])
-        mock_basic_config.assert_called_once_with(level=logging.DEBUG)
+        mock_basic_config.assert_called_once_with(level=logging.DEBUG, handlers=mock.ANY)
 
     @pytest.mark.parametrize(
         ("alias", "level"),
@@ -166,7 +166,7 @@ class TestLogLevels:
             mock.patch.object(noisy.cli.logging, "basicConfig") as mock_basic_config,
         ):
             noisy.main(["--config", str(config_file), "--log", alias])
-        mock_basic_config.assert_called_once_with(level=level)
+        mock_basic_config.assert_called_once_with(level=level, handlers=mock.ANY)
 
     def test_unknown_log_level_is_a_usage_error(self, config_file: Path, capsys: pytest.CaptureFixture[str]):
         with pytest.raises(SystemExit) as exc_info:

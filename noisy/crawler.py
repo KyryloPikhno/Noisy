@@ -6,7 +6,6 @@ from __future__ import annotations
 import contextlib
 import datetime
 import json
-import logging
 import random
 import time
 from email.utils import parsedate_to_datetime
@@ -35,6 +34,7 @@ from noisy.constants import (
 from noisy.exceptions import BlockedRequestError
 from noisy.http_client import blocked_cause, build_session
 from noisy.links import extract_hrefs
+from noisy.logs import get_logger
 from noisy.robots import RobotsCache
 from noisy.security import (
     ensure_public_destination,
@@ -46,6 +46,24 @@ from noisy.security import (
     redact_url,
 )
 from noisy.stats import CrawlStats
+
+log = get_logger(__name__)
+
+
+def _failure_fields(error: BaseException) -> dict[str, Any]:
+    """
+    The structured log fields that say why a fetch failed: the kind of
+    error, the HTTP status behind an error answer, and the reason of a
+    policy refusal (whose text quotes redacted URLs only). The message of
+    any other error is left out, since it may quote a URL as it was.
+    """
+    fields: dict[str, Any] = {"error": type(error).__name__}
+    response = getattr(error, "response", None)
+    if isinstance(error, requests.exceptions.HTTPError) and response is not None:
+        fields["status"] = response.status_code
+    if isinstance(error, BlockedRequestError):
+        fields["reason"] = printable(str(error))
+    return fields
 
 
 class Crawler:
@@ -236,7 +254,15 @@ class Crawler:
             chunks.append(chunk)
             size += len(chunk)
             if size >= MAX_RESPONSE_SIZE:
-                logging.debug("Response from %s exceeds %d bytes, truncating", redact_url(url), MAX_RESPONSE_SIZE)
+                shown = redact_url(url)
+                log.debug(
+                    "response.truncated",
+                    "Response from %s exceeds %d bytes, truncating",
+                    shown,
+                    MAX_RESPONSE_SIZE,
+                    url=shown,
+                    limit_bytes=MAX_RESPONSE_SIZE,
+                )
                 break
         # requests offers no public way to attach an already-read body
         response._content = b"".join(chunks)[:MAX_RESPONSE_SIZE]
@@ -314,7 +340,17 @@ class Crawler:
         remaining = self._remaining_time()
         if remaining is not None:
             delay = min(delay, max(remaining, 0.0))
-        logging.info("Rate limited (429) on %s, backing off for %.1fs", redact_url(response.url or ""), delay)
+        shown = redact_url(response.url or "")
+        log.info(
+            "rate_limit.backoff",
+            "Rate limited (429) on %s, backing off for %.1fs",
+            shown,
+            delay,
+            url=shown,
+            delay_seconds=delay,
+            # what the server asked for, as far as it is honored
+            retry_after_seconds=min(requested_delay, RATE_LIMIT_COOLDOWN_CAP),
+        )
         time.sleep(delay)
 
     @staticmethod
@@ -556,8 +592,9 @@ class Crawler:
                 self._links.remove(random_link)
                 self._sleep_between_requests(minimum=MIN_FAILURE_PAUSE)
                 continue
+            shown = redact_url(random_link)
             try:
-                logging.info("Visiting %s", redact_url(random_link))
+                log.info("page.visit", "Visiting %s", shown, url=shown, depth=depth)
                 response = self._request(random_link)
                 sub_page = self._get_response_text(response)
                 # resolve relative links against the final URL after redirects
@@ -574,10 +611,16 @@ class Crawler:
                     # dead end: remove the link from our list and blacklist it
                     self._remove_and_blacklist(random_link)
 
-            except (requests.exceptions.RequestException, LocationParseError, ValueError):
+            except (requests.exceptions.RequestException, LocationParseError, ValueError) as error:
                 # ValueError covers malformed URLs (e.g. bad IPv6 literals) that
                 # urllib raises before requests can wrap them in RequestException
-                logging.debug("Exception on URL: %s, removing from list and trying again!", redact_url(random_link))
+                log.debug(
+                    "page.failed",
+                    "Exception on URL: %s, removing from list and trying again!",
+                    shown,
+                    url=shown,
+                    **_failure_fields(error),
+                )
                 self._remove_and_blacklist(random_link)
                 # pace failures so a page full of dead or refused links can
                 # never cause a burst of rapid-fire attempts
@@ -586,9 +629,9 @@ class Crawler:
             depth += 1
 
         if self._links:
-            logging.debug("Reached the maximum depth, moving to the next root URL")
+            log.debug("crawl.max_depth_reached", "Reached the maximum depth, moving to the next root URL", depth=depth)
         else:
-            logging.debug("Hit a dead end, moving to the next root URL")
+            log.debug("crawl.dead_end", "Hit a dead end, moving to the next root URL", depth=depth)
 
     def load_config_file(self, file_path: str) -> None:
         """
@@ -676,7 +719,7 @@ class Crawler:
                 # another root if one is available, otherwise just wait
                 available = [root for root in self._config["root_urls"] if not self._is_origin_cooling_down(root)]
                 if not available:
-                    logging.debug("All root URLs are in a rate-limit cooldown, waiting")
+                    log.debug("rate_limit.roots_cooling_down", "All root URLs are in a rate-limit cooldown, waiting")
                     self._sleep_between_requests(minimum=MIN_FAILURE_PAUSE)
                     continue
                 url = random.choice(available)
@@ -685,7 +728,13 @@ class Crawler:
                 body = self._get_response_text(response)
                 # resolve relative links against the final URL after redirects
                 self._links = self._extract_urls(body, response.url or url)
-                logging.debug("found %d links", len(self._links))
+                log.debug(
+                    "root.links_found",
+                    "found %d links",
+                    len(self._links),
+                    url=redact_url(response.url or url),
+                    links=len(self._links),
+                )
                 self._browse_from_links()
                 if not self._links:
                     # the root led to a dead end: pace the retry so a
@@ -698,19 +747,42 @@ class Crawler:
             except BlockedRequestError as refusal:
                 # a policy refusal is not a connection problem: say which
                 # policy refused what (the message carries redacted URLs only)
-                logging.warning("Root URL refused: %s", printable(str(refusal)))
+                log.warning(
+                    "root.refused",
+                    "Root URL refused: %s",
+                    printable(str(refusal)),
+                    url=redact_url(url),
+                    **_failure_fields(refusal),
+                )
                 self._sleep_between_requests(minimum=MIN_FAILURE_PAUSE)
 
-            except requests.exceptions.RequestException:
-                logging.warning("Error connecting to root url: %s", redact_url(url))
+            except requests.exceptions.RequestException as error:
+                shown = redact_url(url)
+                log.warning(
+                    "root.failed", "Error connecting to root url: %s", shown, url=shown, **_failure_fields(error)
+                )
                 self._sleep_between_requests(minimum=MIN_FAILURE_PAUSE)
 
-            except MemoryError:
-                logging.warning("Error: content at url: %s is exhausting the memory", redact_url(url))
+            except MemoryError as error:
+                shown = redact_url(url)
+                log.warning(
+                    "root.failed",
+                    "Error: content at url: %s is exhausting the memory",
+                    shown,
+                    url=shown,
+                    **_failure_fields(error),
+                )
                 self._sleep_between_requests(minimum=MIN_FAILURE_PAUSE)
 
-            except (LocationParseError, ValueError):
-                logging.warning("Error encountered during parsing of: %s", redact_url(url))
+            except (LocationParseError, ValueError) as error:
+                shown = redact_url(url)
+                log.warning(
+                    "root.failed",
+                    "Error encountered during parsing of: %s",
+                    shown,
+                    url=shown,
+                    **_failure_fields(error),
+                )
                 self._sleep_between_requests(minimum=MIN_FAILURE_PAUSE)
 
-        logging.info("Timeout has exceeded, exiting")
+        log.info("crawl.timeout", "Timeout has exceeded, exiting", timeout_seconds=self._config["timeout"])
