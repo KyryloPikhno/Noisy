@@ -25,7 +25,9 @@ import json
 import logging
 import logging.handlers
 import math
+import os
 import sys
+import warnings
 from collections.abc import Mapping
 from types import TracebackType
 from typing import Any
@@ -239,21 +241,33 @@ class _FailSafe(logging.Handler):
     """
 
     destination = "stderr"
-    _failure_reported = False
+    # the events that were reported already: each is reported once
+    _reported: frozenset[str] = frozenset()
 
     def handleError(self, record: logging.LogRecord) -> None:
-        if self._failure_reported:
+        self.report_once(
+            logging.ERROR,
+            "logging.write_failed",
+            "a log record could not be written to %s (%s); further failures are not reported",
+        )
+
+    def report_once(self, level: int, event: str, message: str) -> None:
+        """Reports a problem of this destination on stderr, the first time it
+        occurs, as a record of its own in the format of the log. To be called
+        while the exception that caused the problem is being handled; the
+        message is given the destination and the kind of that exception."""
+        if event in self._reported:
             return
-        self._failure_reported = True
+        self._reported = self._reported | {event}
         error = type(sys.exc_info()[1]).__name__
         notice = logging.makeLogRecord(
             {
                 "name": __name__,
-                "levelno": logging.ERROR,
-                "levelname": logging.getLevelName(logging.ERROR),
-                "msg": "a log record could not be written to %s (%s); further failures are not reported",
+                "levelno": level,
+                "levelname": logging.getLevelName(level),
+                "msg": message,
                 "args": (self.destination, error),
-                _EVENT_ATTRIBUTE: "logging.write_failed",
+                _EVENT_ATTRIBUTE: event,
                 _FIELDS_ATTRIBUTE: {"destination": self.destination, "error": error},
             }
         )
@@ -274,7 +288,13 @@ class LogFileHandler(_FailSafe, logging.handlers.RotatingFileHandler):
     most recent rotated files are kept, older ones are deleted, so the log
     never takes much more than (LOG_FILE_BACKUP_COUNT + 1) * LOG_FILE_MAX_BYTES
     of disk space. The file is opened right away, so a path that cannot be
-    written to fails at startup, and it is appended to, never truncated.
+    written to fails at startup, and it is appended to.
+
+    Rotating means renaming, which the directory of the file must allow. If
+    it does not (a file mounted into a container on its own, a file created
+    in advance in a directory that belongs to someone else), the file is
+    started over each time it is full instead: the log stays bounded and
+    goes on, at the price of the records that were in the file.
     """
 
     def __init__(self, path: str) -> None:
@@ -287,17 +307,32 @@ class LogFileHandler(_FailSafe, logging.handlers.RotatingFileHandler):
         )
         self.destination = printable(path)
 
+    def doRollover(self) -> None:
+        try:
+            super().doRollover()
+        except OSError:
+            self.report_once(
+                logging.WARNING,
+                "logging.rotation_failed",
+                "the log file %s could not be rotated (%s): it is started over each time it is full instead, "
+                "and the records in it are lost",
+            )
+            # the file is reopened by the write that follows
+            os.truncate(self.baseFilename, 0)
+
 
 class LoggingSession:
     """
     What configure_logging put in place, to be undone with close() (or by
     leaving a "with" block): the handlers are flushed, closed and removed,
-    and the root logger gets its former level back.
+    the root logger gets its former level back, and Python warnings go
+    where they went before.
     """
 
-    def __init__(self, handlers: list[logging.Handler], previous_level: int) -> None:
+    def __init__(self, handlers: list[logging.Handler], previous_level: int, captures_warnings: bool = False) -> None:
         self._handlers = handlers
         self._previous_level = previous_level
+        self._captures_warnings = captures_warnings
 
     @property
     def installed(self) -> bool:
@@ -310,11 +345,12 @@ class LoggingSession:
         if not self._handlers:
             return
         root = logging.getLogger()
-        logging.captureWarnings(False)
+        if self._captures_warnings:
+            logging.captureWarnings(False)
         for handler in self._handlers:
             root.removeHandler(handler)
-            # a destination that went away (a closed pipe, a removed
-            # directory) must not turn a clean shutdown into a crash
+            # a destination that went away (a closed pipe, a full disk)
+            # must not turn a clean shutdown into a crash
             with contextlib.suppress(OSError, ValueError):
                 handler.close()
         root.setLevel(self._previous_level)
@@ -327,6 +363,11 @@ class LoggingSession:
         self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
     ) -> None:
         self.close()
+
+
+def _warnings_are_captured() -> bool:
+    """Whether logging.captureWarnings(True) is in effect already."""
+    return getattr(warnings.showwarning, "__module__", None) == logging.__name__
 
 
 def configure_logging(level: int, log_format: str = "text", log_file: str | None = None) -> LoggingSession:
@@ -362,5 +403,8 @@ def configure_logging(level: int, log_format: str = "text", log_file: str | None
         for handler in handlers:
             handler.close()
         return LoggingSession([], previous_level)
+    # warnings that the host application captures already stay captured
+    # when the session ends
+    captures_warnings = not _warnings_are_captured()
     logging.captureWarnings(True)
-    return LoggingSession(handlers, previous_level)
+    return LoggingSession(handlers, previous_level, captures_warnings)

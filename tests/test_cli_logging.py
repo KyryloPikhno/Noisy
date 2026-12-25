@@ -35,8 +35,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TEXT_RECORD = re.compile(rf"{ISO_8601_UTC.pattern} (DEBUG|INFO|WARNING|ERROR|CRITICAL) \S+( [a-z_]+\.[a-z_]+)?: .*")
 
 # What the crawled pages try to get into the log: query strings, a fragment,
-# and credentials in a link (which the crawler refuses to follow).
-SECRETS = ("root-s3cret", "page-s3cret", "frag-s3cret", "user-s3cret", "pass-s3cret")
+# credentials in a link (which the crawler refuses to follow) and credentials
+# of a URL that is quoted in the path of a link (which it does follow).
+SECRETS = ("root-s3cret", "page-s3cret", "frag-s3cret", "user-s3cret", "pass-s3cret", "nested-s3cret")
+# the kind of link web archives and redirectors are made of
+NESTED_LINK = "/web/2020/https://nested-user:nested-s3cret@example.org/x"
 
 
 def make_config(**overrides: Any) -> dict[str, Any]:
@@ -75,9 +78,9 @@ def add_pages_with_secrets(site: LocalSite) -> str:
     URLs that carry secrets. Returns the root URL, which carries one too."""
     links = (
         '<a href="/a?session=page-s3cret">a</a> <a href="/b?token=page-s3cret#frag-s3cret">b</a> '
-        '<a href="http://user-s3cret:pass-s3cret@127.0.0.1:1/c">c</a>'
+        f'<a href="http://user-s3cret:pass-s3cret@127.0.0.1:1/c">c</a> <a href="{NESTED_LINK}">d</a>'
     )
-    for path in ("/?key=root-s3cret", "/a?session=page-s3cret", "/b?token=page-s3cret"):
+    for path in ("/?key=root-s3cret", "/a?session=page-s3cret", "/b?token=page-s3cret", NESTED_LINK):
         site.add_page(path, links)
     return site.base_url + "/?key=root-s3cret"
 
@@ -456,6 +459,26 @@ class TestLifecycle:
         assert entries[2]["reason"] == "interrupted"
         crawl.assert_not_called()
 
+    def test_nothing_runs_between_installing_the_stop_handler_and_the_block_that_handles_it(self, config_file: Path):
+        # from the moment SIGTERM raises KeyboardInterrupt, anything that is
+        # not inside the block that catches it would end in a bare traceback
+        calls = mock.Mock()
+        with (
+            fresh_root_logger(),
+            mock.patch.object(noisy.Crawler, "crawl", lambda self: None),
+            mock.patch("noisy.cli.resolve_version", calls.resolve_version),
+            mock.patch("noisy.cli.signal.signal", calls.install_handler),
+            mock.patch("noisy.cli.log", calls.log),
+        ):
+            noisy.main(["--config", str(config_file)])
+        order = [name for name, _args, _kwargs in calls.mock_calls]
+        installed = order.index("install_handler")
+        assert calls.install_handler.call_args.args[0] == signal.SIGTERM
+        # the version was looked up before; what follows are the "started"
+        # and "stopped" records, both written inside the block
+        assert "resolve_version" in order[:installed]
+        assert order[installed + 1 :] == ["log.info", "log.info"]
+
     def test_a_configuration_error_found_while_crawling_stops_with_an_error(
         self, config_file: Path, capsys: pytest.CaptureFixture[str]
     ):
@@ -578,7 +601,7 @@ class TestCrawlLogs:
             assert isinstance(visit["depth"], int)
         found = next(entry for entry in entries if entry["event"] == "root.links_found")
         assert found["url"] == site.base_url + "/?<redacted>"
-        assert found["links"] == 2  # the link with credentials is not one
+        assert found["links"] == 3  # the link with credentials in its authority is not one
         stopped = entries[-1]
         assert stopped["reason"] == "timeout"
         assert stopped["requests_sent"] == len(site.requests)
@@ -603,6 +626,27 @@ class TestCrawlLogs:
         for secret in SECRETS:
             assert secret not in err
         assert log_file.read_text(encoding="utf-8") == err
+
+    @pytest.mark.parametrize("log_format", logs.LOG_FORMATS)
+    def test_credentials_of_a_url_quoted_in_a_path_are_redacted(
+        self, site: LocalSite, tmp_path: Path, capsys: pytest.CaptureFixture[str], log_format: str
+    ):
+        # the one link of this site, so it is the one that gets visited
+        site.add_page("/", f'<a href="{NESTED_LINK}">archived</a>')
+        site.add_page(NESTED_LINK, f'<a href="{NESTED_LINK}">again</a>')
+        config_path = write_config(tmp_path, root_urls=[site.base_url + "/"])
+        log_file = tmp_path / "noisy.log"
+        argv = ["--config", str(config_path), "--timeout", "1", "-v", "--log-format", log_format]
+        run_real_crawl([*argv, "--log-file", str(log_file)])
+        err = capsys.readouterr().err
+        # the link was followed as it is, and logged without its credentials:
+        # by the crawler (message and field) and by the HTTP stack
+        assert NESTED_LINK in site.requested_paths
+        assert f"Visiting {site.base_url}/web/2020/https://example.org/x" in err
+        assert "GET /web/2020/https://example.org/x HTTP/1.1" in err
+        for output in (err, log_file.read_text(encoding="utf-8")):
+            assert "nested-user" not in output
+            assert "nested-s3cret" not in output
 
     def test_a_text_log_is_one_record_per_line(
         self, site: LocalSite, tmp_path: Path, capsys: pytest.CaptureFixture[str]

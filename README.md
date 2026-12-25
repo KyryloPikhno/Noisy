@@ -186,7 +186,7 @@ In both formats:
 
 - **Timestamps** are ISO 8601 in UTC with millisecond precision (`2026-01-31T09:15:42.118Z`), whatever the time zone of the machine is.
 - **Levels** are the standard names. `DEBUG`: details of a normal run (links found, a link given up on, the HTTP stack). `INFO`: what the crawler does (start, each page visit, a rate-limit pause, stop). `WARNING`: something was skipped but the run goes on (a root URL failed or was refused, unknown configuration keys). `ERROR`: the run cannot start or continue (configuration, log file); exit code 1. `CRITICAL`: an unexpected internal error; exit code 1.
-- **Usage errors** (exit code 2) are printed by the argument parser before logging starts, as plain text on stderr, like `--help` on stdout.
+- **Usage errors** (exit code 2) are printed by the argument parser before logging starts, as plain text on stderr, like `--help` on stdout. The same goes for a warning that Python raises while the program is still being loaded (a dependency complaining about the version of another one, for example).
 
 #### Events
 
@@ -196,13 +196,14 @@ In both formats:
 |-------|-------|--------|---------|
 | `app.started` | INFO | `version`, `config`, `root_urls` (count), `max_depth`, `min_sleep`, `max_sleep`, `timeout_seconds` (`null`: none) | the crawl is about to start |
 | `app.interrupted` | INFO | | Ctrl-C or `SIGTERM` was received |
-| `app.stopped` | INFO | `reason` (`timeout`, `interrupted`, `error`), `elapsed_seconds`, and the `--stats` counters: `requests_sent`, `pages_attempted`, `successful_pages`, `failed_pages`, `blocked_pages`, `redirects_followed`, `robots_fetches` | the crawl is over; always the last record of a crawl |
-| `app.crashed` | CRITICAL | `error`, `exception` | an unexpected internal error (a bug), with its traceback |
+| `app.stopped` | INFO | `reason` (`timeout`, `interrupted`, `error`), `elapsed_seconds`, and the `--stats` counters: `requests_sent`, `pages_attempted`, `successful_pages`, `failed_pages`, `blocked_pages`, `redirects_followed`, `robots_fetches` | the crawl is over; the last record of a run, unless the reason is `error`: the record of that error follows or precedes it |
+| `app.crashed` | CRITICAL | `error`, `exception` | an unexpected internal error (a bug), with its traceback; the last record of such a run, after `app.stopped` if the crawl had started |
 | `config.unreadable` | ERROR | `path`, `reason` | the configuration file could not be read |
 | `config.invalid` | ERROR | `path`, `reason` | the configuration is not valid JSON, not UTF-8, or fails validation |
 | `config.unknown_keys` | WARNING | `keys` | configuration keys Noisy does not know were ignored |
 | `logging.file_unavailable` | ERROR | `path`, `reason` | the `--log-file` could not be opened |
 | `logging.write_failed` | ERROR | `destination`, `error` | a log record could not be written (reported once per destination) |
+| `logging.rotation_failed` | WARNING | `destination`, `error` | the log file could not be renamed: it is started over each time it is full instead (reported once) |
 | `crawl.timeout` | INFO | `timeout_seconds` | the configured timeout was reached |
 | `crawl.dead_end` | DEBUG | `depth` | no links left to follow from this root URL |
 | `crawl.max_depth_reached` | DEBUG | `depth` | `max_depth` pages were visited from this root URL |
@@ -226,17 +227,19 @@ The log is written to `FILE` *in addition to* stderr, in the same format and at 
 noisy --config config.json --log-format json --log-file /var/log/noisy/noisy.log -q
 ```
 
-The file is opened at startup in every mode, so a path that cannot be written to is reported at once (exit code 1) instead of in the middle of a run; if writing fails later (a full disk, a removed directory), that is reported once on stderr and the crawl goes on. One log file belongs to one process: several Noisy processes (or containers) writing to the same file would rotate it under each other, so give each its own.
+The file is opened at startup in every mode, so a path that cannot be written to is reported at once (exit code 1) instead of in the middle of a run; if writing fails later (a full disk), that is reported once on stderr and the crawl goes on. One log file belongs to one process: several Noisy processes (or containers) writing to the same file would rotate it under each other, so give each its own.
+
+Rotating means renaming, so the *directory* of the log file must be writable too. Where it is not — a file created in advance in a directory that belongs to someone else, a single file (rather than a directory) mounted into a container — the file is started over each time it reaches 10 MiB instead: the log stays bounded and goes on, but the records that were in the file are lost, which is reported once on stderr (`logging.rotation_failed`).
 
 #### Redaction
 
 Nothing sensitive is written to either destination, in either format. Noisy's own records only ever contain redacted URLs — credentials, the query string and the fragment are removed (`https://example.com/search?<redacted>`). On top of that, everything that reaches the log is redacted once more on its way out, whichever logger it came from — the HTTP library, any other dependency, Python warnings, tracebacks:
 
-- URLs anywhere in a message lose their credentials, query string and fragment;
+- URLs anywhere in a message lose their credentials, query string and fragment, also a URL that is quoted in the path of another one (`https://web.archive.org/web/2020/https://user:secret@example.com/`);
 - query strings without a URL around them, such as the request lines of the HTTP stack (`"GET /page?<redacted> HTTP/1.1"`), are removed;
-- the value of anything named like a secret — `password`, `token`, `api_key`, `secret`, `signature`, `session_id`, … — written as `name=value` or `name: value`, the `Authorization` and `Cookie` headers, and bearer tokens are replaced by `<redacted>`; a structured field with such a name is replaced whatever it holds.
+- the value of anything named like a secret — `password`, `token`, `api_key`, `secret`, `signature`, `session_id`, … — written as `name=value`, as `name: value` or as a `('name', 'value')` pair, the `Authorization` and `Cookie` headers, and bearer tokens are replaced by `<redacted>`; a structured field with such a name is replaced whatever it holds.
 
-Redaction errs on the side of removing too much: a question mark in an ordinary sentence costs the word behind it.
+Redaction errs on the side of removing too much: a question mark in an ordinary sentence costs the word behind it. Its limit is that it recognizes a secret by where it stands, not by what it looks like: a secret under a name that says nothing is not recognized, and a value that is not in quotes is taken to end at the next space, comma, semicolon or ampersand.
 
 #### Using Noisy as a library
 

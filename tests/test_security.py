@@ -715,6 +715,14 @@ class TestLogRedaction:
             ("http://[2606:4700::1111]/x", "http://[2606:4700::1111]/x"),
             ("http://[broken", "<unparsable URL>"),
             ("not a url", "<unparsable URL>"),
+            # a URL quoted in the path (web archives, redirectors) has
+            # credentials of its own
+            (
+                "https://archive.example/web/2020/https://alice:hunter2@example.org/x?y=1",
+                "https://archive.example/web/2020/https://example.org/x?<redacted>",
+            ),
+            ("https://proxy.example/fetch/http://user:pa/ss@host/x", "https://proxy.example/fetch/http://<redacted>"),
+            ("https://medium.example/@user/post", "https://medium.example/@user/post"),
         ],
     )
     def test_redact_url(self, url: str, expected: str):

@@ -356,9 +356,11 @@ def _run(args: argparse.Namespace) -> None:
             print(_format_effective_config(crawler._config, args))
             return
 
-        signal.signal(signal.SIGTERM, handle_stop_signal)
         config = crawler._config
         version = resolve_version()
+        # from here on a stop signal is a KeyboardInterrupt, wherever it
+        # arrives: nothing but the block that handles it may follow
+        signal.signal(signal.SIGTERM, handle_stop_signal)
         started = time.monotonic()
         # how the crawl ended: "timeout" (the only way crawl() returns),
         # "interrupted" (Ctrl-C or SIGTERM) or "error"

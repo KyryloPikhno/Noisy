@@ -158,11 +158,13 @@ Everything written to stderr or to the `--log-file` passes through one
 place, where it is redacted again as free text: the messages of every
 logger (the HTTP stack, any other dependency, Python warnings), tracebacks
 and structured fields. That layer removes credentials, query strings and
-fragments from URLs anywhere in the text, query strings that stand alone
-(request lines), the values of names that denote a secret (`password`,
-`token`, `api_key`, `secret`, `signature`, …), the `Authorization` and
-`Cookie` headers and bearer tokens; a structured field with such a name is
-replaced whatever it holds. It errs on the side of removing too much, and
+fragments from URLs anywhere in the text (also from a URL quoted in the
+path of another one, as the links of web archives are), query strings that
+stand alone (request lines), the values of names that denote a secret
+(`password`, `token`, `api_key`, `secret`, `signature`, …) written as
+`name=value`, `name: value` or a `('name', 'value')` pair, the
+`Authorization` and `Cookie` headers and bearer tokens; a structured field
+with such a name is replaced whatever it holds. It errs on the side of removing too much, and
 its cost is linear in the length of the text, so a hostile page cannot use
 it to stall the crawler. An unexpected internal error is logged through the
 same place instead of being printed as a bare traceback.
@@ -178,9 +180,11 @@ record as it is, unredacted, for every failed write.
 What the redaction cannot do: it recognizes secrets by where they stand (in
 a URL, in a query string, next to a telling name), not by what they look
 like. A secret that a library logged as bare text, or under a name that says
-nothing, is not recognized. Log files are created with the permissions the
-process's umask gives them; they contain the (redacted) URLs that were
-visited, so restrict the directory if that matters to you.
+nothing, is not recognized, and a value that is not in quotes is taken to
+end at the next space, comma, semicolon or ampersand, so the rest of a
+secret that contains one of those stays. Log files are created with the
+permissions the process's umask gives them; they contain the (redacted)
+URLs that were visited, so restrict the directory if that matters to you.
 
 ### Stateless traffic
 

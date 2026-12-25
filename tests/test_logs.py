@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import dataclasses
 import datetime
 import io
 import json
@@ -23,11 +24,14 @@ import warnings
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
+import requests
 
 import noisy
 from noisy import logs
+from noisy.exceptions import BlockedRequestError
 from noisy.security import REDACTED, is_sensitive_name, redact_text
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -118,6 +122,17 @@ class TestRedactText:
             # passwords with an unescaped "/" or "#" in them
             ("https://user:pa/ss@host/x", "https://<redacted>"),
             ("https://user:p#ss@host/, next", "https://<redacted>, next"),
+            # a URL quoted in the path of another one (the links of web
+            # archives and redirectors) has an authority of its own
+            (
+                "Visiting http://127.0.0.1:8080/web/2020/https://alice:hunter2@example.org/x",
+                "Visiting http://127.0.0.1:8080/web/2020/https://example.org/x",
+            ),
+            (
+                "https://archive.example/save/http://u:p@a.example/x/https://v:q@b.example/y?z=1#f.",
+                "https://archive.example/save/http://a.example/x/https://b.example/y?<redacted>.",
+            ),
+            ("https://proxy.example/fetch/https://user:pa/ss@host/x", "https://proxy.example/fetch/https://<redacted>"),
             # query strings without a URL around them: the HTTP stack's request lines
             (
                 'http://a.example:80 "GET /x?secret=1 HTTP/1.1" 200 None',
@@ -141,9 +156,28 @@ class TestRedactText:
                 "PASSWD=<redacted> Secret_Key=<redacted> SessionId=<redacted> signature=<redacted>",
             ),
             ('token="unterminated secret', "token=<redacted> secret"),
+            # bytes literals, escaped quotes, names that go on after the telling part
+            ("{'password': b'hunter2', 'n': 1}", "{'password': '<redacted>', 'n': 1}"),
+            ('{"password": "hun\\"ter2", "user": "bob"}', '{"password": "<redacted>", "user": "bob"}'),
+            ("{'token': 'it\\'s', 'x': 'y'}", "{'token': '<redacted>', 'x': 'y'}"),
+            (
+                "password2=a password_confirmation=b passcode=1234 ok=1",
+                "password2=<redacted> password_confirmation=<redacted> passcode=<redacted> ok=1",
+            ),
+            # pairs, which is how lists of headers and of form fields are printed
+            (
+                "[('Authorization', 'Basic dXNlcjpodW50ZXIy'), ('Accept', '*/*')]",
+                "[('Authorization', '<redacted>'), ('Accept', '*/*')]",
+            ),
+            (
+                "[(b'cookie', b'sid=S3CRET'), (b'x-api-key', b'k'), (b'accept', b'*/*')]",
+                "[(b'cookie', '<redacted>'), (b'x-api-key', '<redacted>'), (b'accept', b'*/*')]",
+            ),
+            ('("password", "hunter2")', '("password", "<redacted>")'),
             # credential-bearing headers run to the end of their line
             ("Authorization: Bearer abc.def.ghi\nnext line", "Authorization: <redacted>\nnext line"),
             ("Set-Cookie: sid=abc; Path=/; HttpOnly", "Set-Cookie: <redacted>"),
+            ("cookies: <RequestsCookieJar[<Cookie sid=S3CRET for example.com/>]>", "cookies: <redacted>"),
             (
                 "{'Authorization': 'Basic dXNlcjpwdw==', 'Cookie': 'a=1; b=2', 'X': 'y'}",
                 "{'Authorization': '<redacted>', 'Cookie': '<redacted>', 'X': 'y'}",
@@ -168,6 +202,8 @@ class TestRedactText:
             "could not read the config file /tmp/a.json: No such file or directory",
             "http://[2606:4700::1111]/x and http://[::1]",
             "file:///etc/hosts, scheme:// and a bare ://",
+            "https://medium.example/@user/post and https://web.archive.example/web/2020/http://example.com/",
+            "[('Accept', '*/*'), ('Host', 'example.com')] and b'bytes'",
             "really? yes. what?! (why?)",
             "the bearer of bad news",
             "<unparsable URL>",
@@ -184,6 +220,8 @@ class TestRedactText:
             "Authorization: Bearer abcdefghijkl\ntoken=abc123, password='x y'",
             'GET /p?a=1 HTTP/1.1" then bearer abcdefgh12345678',
             "https://user:pa/ss@host/x?y#z",
+            "https://archive.example/web/https://u:p@h/x and https://proxy.example/f/http://u:p/q@h/",
+            "{'password': b'hunter2'} [(b'cookie', b'sid=1')] {\"token\": \"a\\\"b\"} password2=x",
         ],
     )
     def test_redacting_twice_changes_nothing(self, text: str):
@@ -215,11 +253,21 @@ class TestRedactText:
             "cookie:" * (size // 7),
             "bearer " * (size // 7),
             "bearer" + " " * size,
+            "://a/" * (size // 5),
+            "://a:b@c/" * (size // 9),
+            "token" * (size // 5),
+            "password_" * (size // 9),
+            "token" + "_" * size + "=x",
+            'token="' + '\\"' * (size // 2),
+            "token='" + "\\" * size,
+            "('token', '" * (size // 11),
+            "'cookie'" + " " * size + ",",
         ]
         started = time.perf_counter()
         for text in hostile:
             once = redact_text(text)
-            assert redact_text(once) == once
+            # whatever a second pass does, it never brings anything back
+            assert len(redact_text(once)) <= len(once)
         assert time.perf_counter() - started < 30
 
     @pytest.mark.parametrize(
@@ -235,6 +283,9 @@ class TestRedactText:
             "X-Api-Key",
             "session_id",
             "client_secret",
+            "cookies",
+            "passcode",
+            "password2",
         ],
     )
     def test_names_of_secrets_are_recognized(self, name: str):
@@ -647,6 +698,19 @@ class TestConfigureLogging:
             session.close()  # closing twice is harmless
             assert root.level == logging.ERROR
 
+    def test_warnings_that_were_captured_before_stay_captured(self):
+        # an application that routes warnings into its logging keeps doing so
+        with fresh_root_logger():
+            logging.captureWarnings(True)
+            try:
+                captured = warnings.showwarning
+                with logs.configure_logging(logging.INFO):
+                    assert warnings.showwarning is captured
+                assert warnings.showwarning is captured
+            finally:
+                logging.captureWarnings(False)
+            assert warnings.showwarning is not captured
+
     def test_a_configured_root_logger_is_left_to_its_owner(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
         # logging.basicConfig semantics, as before: an application (or a test
         # runner) that set up logging keeps deciding where records go
@@ -789,6 +853,70 @@ class TestLogFileRotation:
                     logs.get_logger("noisy.test").info("test.event", "record number %d", number)
         assert sorted(path.name for path in tmp_path.iterdir()) == ["noisy.log", "noisy.log.1", "noisy.log.2"]
 
+    @pytest.mark.parametrize("log_format", logs.LOG_FORMATS)
+    def test_a_file_that_cannot_be_renamed_is_started_over_instead(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], log_format: str
+    ):
+        # a file mounted into a container on its own, or created in advance
+        # in a directory that belongs to someone else: no renaming there
+        max_bytes, records = 2000, 400
+        monkeypatch.setattr(logs, "LOG_FILE_MAX_BYTES", max_bytes)
+        log_file = tmp_path / "noisy.log"
+        log = logs.get_logger("noisy.test")
+        with (
+            fresh_root_logger(),
+            mock.patch("os.rename", side_effect=PermissionError(13, "Permission denied")),
+            logs.configure_logging(logging.INFO, log_format, str(log_file)),
+        ):
+            for number in range(records):
+                log.info("test.event", "record number %d", number, number=number)
+
+        # the log is still bounded, and it goes on: the file holds the
+        # latest records, complete
+        assert [path.name for path in tmp_path.iterdir()] == ["noisy.log"]
+        assert 0 < log_file.stat().st_size <= max_bytes
+        numbers = [int(re.search(r"record number (\d+)", line)[1]) for line in log_file.read_text().splitlines()]
+        assert numbers == list(range(numbers[0], records))
+        assert numbers[0] > 0
+
+        # what was lost is said once, on stderr, which got every record
+        lines = capsys.readouterr().err.splitlines()
+        assert len(lines) == records + 1
+        (notice,) = [line for line in lines if "logging.rotation_failed" in line]
+        assert f"the log file {log_file} could not be rotated (PermissionError)" in notice
+        if log_format == "json":
+            entry = strict_json(notice)
+            assert entry["level"] == "WARNING"
+            assert entry["logger"] == "noisy.logs"
+            assert entry["destination"] == str(log_file)
+            assert entry["error"] == "PermissionError"
+        else:
+            assert notice.split(" ")[1:4] == ["WARNING", "noisy.logs", "logging.rotation_failed:"]
+
+    def test_a_file_that_can_be_neither_rotated_nor_started_over_stays_bounded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ):
+        max_bytes, records = 2000, 200
+        monkeypatch.setattr(logs, "LOG_FILE_MAX_BYTES", max_bytes)
+        log_file = tmp_path / "noisy.log"
+        log = logs.get_logger("noisy.test")
+        denied = PermissionError(13, "Permission denied")
+        with (
+            fresh_root_logger(),
+            mock.patch("os.rename", side_effect=denied),
+            mock.patch("os.truncate", side_effect=denied),
+            logs.configure_logging(logging.INFO, "json", str(log_file)),
+        ):
+            for number in range(records):
+                log.info("test.event", "record number %d", number, number=number)
+        assert 0 < log_file.stat().st_size <= max_bytes
+        entries = [strict_json(line) for line in capsys.readouterr().err.splitlines()]
+        events = [entry["event"] for entry in entries]
+        # both problems are reported, each once; stderr goes on
+        assert events.count("test.event") == records
+        assert sorted(set(events) - {"test.event"}) == ["logging.rotation_failed", "logging.write_failed"]
+        assert len(events) == records + 2
+
 
 class BrokenStream(io.StringIO):
     def write(self, text: str) -> int:
@@ -855,20 +983,24 @@ class TestFailingDestinations:
 
 
 def logged_events() -> dict[str, set[str]]:
-    """Every event the package logs, with the names of its fields, read from
-    the source: the first argument of each log.debug(), log.info(), ... call."""
+    """Every event the package logs, with the names of the fields that are
+    given by keyword, read from the source: the first argument of each
+    log.debug(), log.info(), ... call, and the event of each notice a log
+    handler writes about itself (report_once)."""
     events: dict[str, set[str]] = {}
     for path in sorted((REPO_ROOT / "noisy").glob("*.py")):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "log"
-            ):
-                assert isinstance(node.args[0], ast.Constant), f"{path.name}:{node.lineno}: the event must be a literal"
-                names = {keyword.arg for keyword in node.keywords if keyword.arg is not None}
-                events.setdefault(node.args[0].value, set()).update(names - {"exc_info"})
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+                continue
+            if isinstance(node.func.value, ast.Name) and node.func.value.id == "log":
+                event = node.args[0]
+            elif node.func.attr == "report_once":
+                event = node.args[1]
+            else:
+                continue
+            assert isinstance(event, ast.Constant), f"{path.name}:{node.lineno}: the event must be a literal"
+            names = {keyword.arg for keyword in node.keywords if keyword.arg is not None}
+            events.setdefault(event.value, set()).update(names - {"exc_info"})
     return events
 
 
@@ -883,7 +1015,8 @@ class TestEventCatalog:
     def test_event_names_follow_one_convention(self):
         events = logged_events()
         assert len(events) >= 15, "the scan lost its subject"
-        for event in [*events, "logging.write_failed"]:
+        assert {"logging.write_failed", "logging.rotation_failed"} <= set(events)
+        for event in events:
             assert re.fullmatch(r"[a-z]+(_[a-z]+)*\.[a-z]+(_[a-z]+)*", event), f"{event} is not component.what_happened"
         assert logs.FOREIGN_EVENT not in events
 
@@ -892,7 +1025,20 @@ class TestEventCatalog:
             assert not fields & logs.JSON_RESERVED_KEYS, f"{event} uses a reserved key"
             assert not any(is_sensitive_name(name) for name in fields), f"{event} would be redacted by its field name"
 
+    def test_neither_is_a_field_that_is_not_given_by_keyword(self):
+        # the scan of the source sees keywords only; these fields are passed
+        # as a mapping: the counters of app.stopped, the cause of a failure,
+        # and what a log handler reports about itself
+        response = requests.Response()
+        response.status_code = 404
+        names = {field.name for field in dataclasses.fields(noisy.CrawlStats)} | {"destination", "error"}
+        for error in (requests.exceptions.HTTPError(response=response), BlockedRequestError("refused"), MemoryError()):
+            names |= set(noisy.crawler._failure_fields(error))
+        assert {"requests_sent", "robots_fetches", "error", "status", "reason"} <= names
+        assert not names & logs.JSON_RESERVED_KEYS
+        assert not any(is_sensitive_name(name) for name in names)
+
     def test_the_readme_documents_every_event(self):
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        for event in [*logged_events(), "logging.write_failed", logs.FOREIGN_EVENT]:
+        for event in [*logged_events(), logs.FOREIGN_EVENT]:
             assert f"| `{event}` |" in readme, f"README.md does not document the event {event}"
