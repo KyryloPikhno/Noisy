@@ -5,6 +5,7 @@
 noisy/__pycache__
 !pyproject.toml
 !requirements.txt
+!requirements-build.txt
 !README.md
 !LICENSE
 !config.json
