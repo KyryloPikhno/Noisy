@@ -35,7 +35,7 @@ pip install .
 noisy --config config.json
 ```
 
-**Or** just install the dependencies (`requests` and `urllib3`) and run it straight from the checkout:
+**Or** just install the dependencies (`requests`, `urllib3` and what they need, at the exact versions Noisy is tested with) and run it straight from the checkout:
 
 ```
 pip install -r requirements.txt
@@ -327,7 +327,7 @@ $ docker run -it noisy --config config.json --log debug
 
 ## Docker
 
-The image is multi-stage, based on the official `python:3.13-alpine` image, installs Noisy from its Python packaging, and runs as a dedicated non-root user (UID 65532). It works on `linux/amd64` and `linux/arm64` (including Apple Silicon), and the same base image also provides `linux/arm/v6` and `linux/arm/v7` for older Raspberry Pi models — the separate `Dockerfile.pi` is gone; one `Dockerfile` now covers every platform.
+The image is multi-stage, based on the official `python:3.14-alpine` image (pinned by digest), installs the locked dependencies and then Noisy itself from its Python packaging, and runs as a dedicated non-root user (UID 65532). It works on `linux/amd64` and `linux/arm64` (including Apple Silicon), and the same base image also provides `linux/arm/v6` and `linux/arm/v7` for older Raspberry Pi models — the separate `Dockerfile.pi` is gone; one `Dockerfile` now covers every platform.
 
 ### Build and run
 
@@ -472,7 +472,40 @@ python -m pytest --cov=noisy --cov-report=term-missing
 python -m unittest discover -s tests
 ```
 
-Continuous integration runs on GitHub Actions (see `.github/workflows/ci.yml`): Ruff lint and format checks, the test suite with coverage on Python 3.11–3.14, a package build, CLI smoke tests, and a multi-platform Docker build (amd64 + arm64) with container smoke tests, on every pull request and push to `master`.
+Continuous integration runs on GitHub Actions (see `.github/workflows/ci.yml`): Ruff lint and format checks, the test suite with coverage on Python 3.11–3.14, a package build, CLI smoke tests, an audit of the locked dependencies for known vulnerabilities, and a multi-platform Docker build (amd64 + arm64) with container smoke tests, on every pull request and push to `master`, and once a week.
+
+### Dependencies
+
+`pyproject.toml` is the single source of truth: it declares the runtime dependencies (`requests` 2.33 or later and `urllib3` 2.8 or later — the oldest releases without known vulnerabilities), the development tools (the `dev` extra) and the build backend. The three `requirements*.txt` files are lock files generated from it, and are never edited by hand:
+
+| File | Pins | Installed by |
+| --- | --- | --- |
+| `requirements.txt` | the runtime dependencies | the Docker image, CI, `pip install -r requirements.txt` |
+| `requirements-dev.txt` | the runtime dependencies and the `dev` extra | CI (lint and tests) |
+| `requirements-build.txt` | the build backend (setuptools) | the Docker image, CI |
+
+Each package in them is pinned to an exact version and to the hashes of its files, so `pip` installs the same thing everywhere or fails. This sets up the environment that CI tests with:
+
+```
+pip install -r requirements.txt -r requirements-dev.txt -r requirements-build.txt
+pip install --no-index --no-build-isolation -e ".[dev]"
+```
+
+The second command is offline on purpose: nothing that is not locked can be pulled in, and it fails if the lock files no longer satisfy `pyproject.toml`. (`pip install -e ".[dev]"` on its own, as above, installs the newest versions that `pyproject.toml` allows instead. The lock files are resolved on Linux and macOS; on Windows the development tools need that form.)
+
+After changing a dependency in `pyproject.toml`, regenerate the lock files with [pip-tools](https://pip-tools.readthedocs.io/) (`pip install pip-tools`); add `--upgrade` to also move every pin to the latest release:
+
+```
+pip-compile --generate-hashes --strip-extras --output-file=requirements.txt pyproject.toml
+pip-compile --generate-hashes --strip-extras --extra=dev --output-file=requirements-dev.txt pyproject.toml
+pip-compile --generate-hashes --strip-extras --allow-unsafe --only-build-deps --all-build-deps --output-file=requirements-build.txt pyproject.toml
+```
+
+Routine updates need none of this: Dependabot (see `.github/dependabot.yml`) opens one grouped pull request a week for each of the Python lock files, the Docker base image and the GitHub Actions. It rewrites pins and hashes in place, so when an update brings in a package that is not locked yet, CI fails on the unpinned package and the lock files have to be regenerated as above. The audit that CI runs is [pip-audit](https://pypi.org/project/pip-audit/) (`pip install pip-audit`):
+
+```
+pip-audit --strict --require-hashes --disable-pip -r requirements.txt -r requirements-dev.txt -r requirements-build.txt
+```
 
 ## Some examples
 

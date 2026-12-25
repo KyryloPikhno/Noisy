@@ -1,0 +1,40 @@
+# Weekly dependency updates, grouped into one pull request per ecosystem.
+version: 2
+updates:
+  # Python: pyproject.toml declares the dependencies and the requirements*.txt
+  # lock files pin them (see "Dependencies" in README.md).
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    # move the pins in the lock files; leave a range in pyproject.toml alone
+    # for as long as it allows the new release
+    versioning-strategy: increase-if-necessary
+    groups:
+      python:
+        patterns: ["*"]
+
+  # Docker: the base image of the Dockerfile, pinned by tag and digest.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # the digest is refreshed, but moving the image to another Python
+      # release is a deliberate change (CI tests Python 3.11-3.14)
+      - dependency-name: python
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+    groups:
+      docker:
+        patterns: ["*"]
+
+  # GitHub Actions: the actions of the workflows, pinned by commit.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]

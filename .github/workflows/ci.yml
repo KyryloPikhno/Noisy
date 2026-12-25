@@ -4,6 +4,10 @@ on:
   push:
     branches: [master]
   pull_request:
+  schedule:
+    # weekly: an advisory published against a locked dependency must surface
+    # even when nothing is pushed
+    - cron: "23 5 * * 1"
 
 permissions:
   contents: read
@@ -18,14 +22,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: pyproject.toml
-      - name: Install dependencies
-        run: python -m pip install -e ".[dev]"
+          cache-dependency-path: requirements-dev.txt
+      - name: Install locked dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.txt
       - name: Ruff lint
         run: ruff check --output-format=github .
       - name: Ruff format check
@@ -40,14 +44,26 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-          cache-dependency-path: pyproject.toml
-      - name: Install dependencies
-        run: python -m pip install -e ".[dev]"
+          cache-dependency-path: requirements*.txt
+      - name: Install locked dependencies
+        # every package is pinned by version and hash; naming the runtime lock
+        # next to the development lock makes pip refuse a package on whose
+        # version the two disagree
+        run: >-
+          python -m pip install --require-hashes
+          -r requirements.txt -r requirements-dev.txt -r requirements-build.txt
+      - name: Install noisy
+        # offline: nothing that is not locked can be pulled in, and the step
+        # fails if the lock files no longer satisfy the dependencies that
+        # pyproject.toml declares
+        run: |
+          python -m pip install --no-index --no-build-isolation -e ".[dev]"
+          python -m pip check
       - name: Run tests with coverage
         run: python -m pytest --cov=noisy --cov-report=term-missing
       - name: Run unittest suite directly
@@ -58,19 +74,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: requirements.txt
       - name: Build sdist and wheel
+        # the packaging tools are not dependencies of the project and are not
+        # locked; they get an environment of their own, so that the wheel is
+        # tested below with nothing but the locked runtime dependencies
         run: |
-          python -m pip install build twine
-          python -m build
-          python -m twine check dist/*
+          python -m venv "$RUNNER_TEMP/packaging"
+          "$RUNNER_TEMP/packaging/bin/python" -m pip install build twine
+          "$RUNNER_TEMP/packaging/bin/python" -m build
+          "$RUNNER_TEMP/packaging/bin/python" -m twine check dist/*
       - name: Install built wheel
-        run: python -m pip install dist/*.whl
+        # like the Docker image: on top of the locked runtime dependencies and
+        # offline, so the requirements of the wheel must be met by the lock
+        run: |
+          python -m pip install --require-hashes -r requirements.txt
+          python -m pip install --no-index dist/*.whl
+          python -m pip check
       - name: CLI smoke test (--help)
         run: |
           noisy --help
@@ -140,16 +165,34 @@ jobs:
           PYEOF
           kill "$SERVER_PID"
 
+  audit:
+    name: Dependency audit (pip-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Audit the locked dependencies for known vulnerabilities
+        # the lock files are audited as written (no resolution, hashes
+        # required), so the result covers exactly what CI and the Docker image
+        # install; the scanner itself is deliberately the latest release
+        run: |
+          python -m pip install pip-audit
+          pip-audit --strict --require-hashes --disable-pip \
+            -r requirements.txt -r requirements-dev.txt -r requirements-build.txt
+
   docker:
     name: Docker build & smoke test
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build multi-platform image (no push)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -157,7 +200,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Build native image for smoke tests
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           load: true
