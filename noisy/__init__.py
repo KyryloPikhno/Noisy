@@ -1,6 +1,7 @@
 """Noisy: a simple random HTTP/DNS traffic noise generator.
 
-Created by Itay Hury (https://github.com/1tayH/noisy).
+Copyright (C) 2026 Kyrylo Pikhno (https://github.com/KyryloPikhno/Noisy).
+Inspired by the original noisy by Itay Hury (https://github.com/1tayH/noisy).
 Licensed under the GNU GPLv3 License, see the LICENSE file for details.
 
 This package re-exports the public API; the implementation lives in the

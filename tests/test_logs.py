@@ -1038,7 +1038,7 @@ class TestEventCatalog:
         assert not names & logs.JSON_RESERVED_KEYS
         assert not any(is_sensitive_name(name) for name in names)
 
-    def test_the_readme_documents_every_event(self):
-        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    def test_the_reference_documents_every_event(self):
+        reference = (REPO_ROOT / "docs" / "reference.md").read_text(encoding="utf-8")
         for event in [*logged_events(), logs.FOREIGN_EVENT]:
-            assert f"| `{event}` |" in readme, f"README.md does not document the event {event}"
+            assert f"| `{event}` |" in reference, f"docs/reference.md does not document the event {event}"

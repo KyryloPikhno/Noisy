@@ -10,7 +10,7 @@ readme = "README.md"
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
 authors = [
-    { name = "Itay Hury" },
+    { name = "Kyrylo Pikhno" },
 ]
 requires-python = ">=3.11"
 # This file is the single source of truth for dependencies. The lower bounds
@@ -38,7 +38,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/1tayH/noisy"
+Homepage = "https://github.com/KyryloPikhno/Noisy"
+Repository = "https://github.com/KyryloPikhno/Noisy"
+Documentation = "https://github.com/KyryloPikhno/Noisy#readme"
 
 [project.scripts]
 noisy = "noisy.cli:main"
