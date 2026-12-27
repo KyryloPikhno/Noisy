@@ -244,9 +244,9 @@ suite's local HTTP server and is not reachable from the CLI.
 - **IDN/punycode domains** are matched as given; the allowlist does not
   normalize internationalized domain names.
 - **Service sandboxing is out of scope here.** Hardening the systemd unit and
-  an AppArmor profile (upstream issues
-  [#43](https://github.com/1tayH/noisy/issues/43) and
-  [#47](https://github.com/1tayH/noisy/issues/47)) are deployment-level
+  an AppArmor profile
+  ([1tayH/noisy#43](https://github.com/1tayH/noisy/issues/43) and
+  [1tayH/noisy#47](https://github.com/1tayH/noisy/issues/47)) are deployment-level
   measures planned separately; running Noisy as an unprivileged user in a
   container or hardened unit is recommended regardless.
 

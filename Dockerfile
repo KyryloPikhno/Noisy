@@ -40,10 +40,11 @@ FROM base
 # base.name repeats the tag of the FROM line at the top: change them together.
 LABEL org.opencontainers.image.title="noisy" \
       org.opencontainers.image.description="A simple random HTTP/DNS traffic noise generator" \
-      org.opencontainers.image.source="https://github.com/KyryloPikhno/noisy" \
-      org.opencontainers.image.url="https://github.com/1tayH/noisy" \
+      org.opencontainers.image.source="https://github.com/KyryloPikhno/Noisy" \
+      org.opencontainers.image.url="https://github.com/KyryloPikhno/Noisy" \
+      org.opencontainers.image.documentation="https://github.com/KyryloPikhno/Noisy#readme" \
       org.opencontainers.image.licenses="GPL-3.0-only" \
-      org.opencontainers.image.authors="Itay Hury" \
+      org.opencontainers.image.authors="Kyrylo Pikhno" \
       org.opencontainers.image.version="1.0.0" \
       org.opencontainers.image.base.name="docker.io/library/python:3.14-alpine"
 

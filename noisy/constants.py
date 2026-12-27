@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 # Hard cap on how much of a response body is read, so a single huge page
-# cannot exhaust memory (upstream issue #13).
+# cannot exhaust memory (1tayH/noisy#13).
 MAX_RESPONSE_SIZE = 5 * 1024 * 1024  # 5 MiB
 # Longest single in-line pause for an HTTP 429 Retry-After header; the full
 # (longer) duration is honored through a per-origin cooldown instead.
